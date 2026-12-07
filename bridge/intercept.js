@@ -5,7 +5,7 @@
     create(runtime) {
       const {
         originalFetch, emitCollection, isMarketplaceDetailApi, isMarketplaceListApi, isPacksOpenApi,
-        isMarketplaceFeedApi, emitOwnership,
+        isMarketplaceFeedApi, emitOwnership, emitLedger,
         isTradesApi, isGlobalCardsApi,
         getGlobalCollectionSummaryCardId, emitGlobalCollectionInspectedCard,
         emitTrades, fetchTrades,
@@ -35,6 +35,7 @@
             } else if (url && isMarketplaceFeedApi(url) && method.toUpperCase() === 'GET') {
               response.clone().json().then((json) => {
                 emitOwnership(json);
+                emitLedger(json);
                 if (isMarketplaceListApi(url)) emitMarketplaceList(json);
               }).catch(() => {});
             } else if (url && isPacksOpenApi(url)) {
@@ -90,6 +91,7 @@
                   emitMarketplaceDetail(json);
                 } else if (isMarketplaceFeedApi(this.__wmUrl)) {
                   emitOwnership(json);
+                  emitLedger(json);
                   if (isMarketplaceListApi(this.__wmUrl)) emitMarketplaceList(json);
                 } else if (isPacksOpenApi(this.__wmUrl)) {
                   emitPackOpened(json);

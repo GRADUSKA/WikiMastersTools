@@ -49,6 +49,8 @@
         runtime.compactMode.ensureCompactControl();
         runtime.cardExtras.renderCardExtras();
         runtime.wishlistLink.render();
+        // Partout : le solde affiché dans l'en-tête est relevé sur toutes les pages.
+        runtime.ledger.render();
         runtime.extraTools.render();
       }
 

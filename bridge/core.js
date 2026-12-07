@@ -171,6 +171,46 @@
         }
       }
 
+      // Le site renvoie au plus tes 50 derniers achats et 50 dernières annonces, quel que soit « limit »
+      // (« Mes enchères » demande limit=1 et les reçoit quand même).
+      const LEDGER_LIST_SIZE = 50;
+
+      // Tes achats (« won ») et tes ventes conclues (« history ») : la liste ne garde que les derniers,
+      // d'où la date de son plus ancien élément, pour repérer un trou si une liste pleine ne rejoint plus le relevé précédent.
+      function emitLedger(json) {
+        if (json?.mine !== true && json?.mine !== 'true') return;
+        const won = Array.isArray(json.won) ? json.won : [];
+        const history = Array.isArray(json.history) ? json.history : [];
+        if (!won.length && !history.length) return;
+
+        const pick = (list, kind) => list
+          .filter((auction) => (auction?.id || auction?.id === 0) && auction.status === 'settled_sold' &&
+            Number(auction.final_price) > 0 && auction.settled_at)
+          .map((auction) => ({
+            id: String(auction.id),
+            kind,
+            price: Number(auction.final_price),
+            at: auction.settled_at,
+            cardId: auction.card_id || auction.card?.id || null,
+            title: auction.card?.wikipedia_title || null,
+            rarity: auction.snapshot_rarity || auction.card?.rarity || null
+          }));
+        const oldest = (list) => {
+          const times = list
+            .map((auction) => Date.parse(auction?.settled_at || auction?.end_at || auction?.created_at))
+            .filter(Number.isFinite);
+          return times.length ? new Date(Math.min(...times)).toISOString() : null;
+        };
+
+        window.dispatchEvent(new CustomEvent('wm-average-ledger', {
+          detail: {
+            entries: [...pick(won, 'buy'), ...pick(history, 'sell')],
+            full: { buy: won.length >= LEDGER_LIST_SIZE, sell: history.length >= LEDGER_LIST_SIZE },
+            oldest: { buy: oldest(won), sell: oldest(history) }
+          }
+        }));
+      }
+
       function isTradesApi(url) {
         try {
           const parsed = new URL(url, location.origin);
@@ -431,7 +471,7 @@
       return {
         originalFetch, MAX_COLLECTION_PAGES, MAX_BULK_PACKS, RARITY_ORDER,
         MARKETPLACE_MINE_CACHE_TTL, mapTags, mapEntry, extractCards, emitCollection,
-        isMarketplaceDetailApi, isMarketplaceListApi, isMarketplaceFeedApi, emitOwnership, isPacksOpenApi, isTradesApi,
+        isMarketplaceDetailApi, isMarketplaceListApi, isMarketplaceFeedApi, emitOwnership, emitLedger, isPacksOpenApi, isTradesApi,
         isGlobalCardsApi, getGlobalCollectionSummaryCardId, emitGlobalCollectionInspectedCard,
         mapPackCards, emitPackOpened, mapTrade, emitTrades, fetchTrades,
         emitMarketplaceDetail, emitMarketplaceList, fetchJsonRetry, sleep

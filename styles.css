@@ -202,6 +202,192 @@
   padding: 16px;
 }
 
+.wm-ledger-modal {
+  width: min(820px, calc(100vw - 28px));
+}
+
+.wm-ledger-periods,
+.wm-ledger-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 18px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.wm-ledger-periods .wm-tool-button:not(.is-active) {
+  background: transparent;
+  color: #e9d5ff;
+}
+
+.wm-ledger-periods .wm-tool-button:not(.is-active):hover {
+  background: rgba(191, 148, 255, 0.18);
+}
+
+.wm-ledger-search {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.7);
+  color: #e2e8f0;
+  font: inherit;
+  font-size: 13px;
+}
+
+.wm-ledger-filters .wm-tool-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.wm-ledger-facts {
+  margin: 0;
+  color: #cbd5e1;
+  font-size: 12px;
+}
+
+.wm-ledger-rarities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wm-ledger-rarity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 8px;
+  color: #cbd5e1;
+  font-size: 11px;
+}
+
+a.wm-ledger-title {
+  color: inherit;
+  text-decoration: none;
+}
+
+a.wm-ledger-title:hover {
+  color: #bf94ff;
+  text-decoration: underline;
+}
+
+.wm-ledger-more {
+  align-self: center;
+}
+
+.wm-ledger-body {
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 18px 18px;
+}
+
+.wm-ledger-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.wm-ledger-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.6);
+}
+
+.wm-ledger-stat-label,
+.wm-ledger-stat small,
+.wm-ledger-date {
+  color: #94a3b8;
+  font-size: 11px;
+}
+
+.wm-ledger-stat strong {
+  font-size: 18px;
+}
+
+.wm-ledger-modal .is-positive {
+  color: #4ade80;
+}
+
+.wm-ledger-modal .is-negative {
+  color: #f87171;
+}
+
+.wm-ledger-stat.is-positive strong,
+.wm-ledger-stat.is-negative strong {
+  color: inherit;
+}
+
+.wm-ledger-warning {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(251, 191, 36, 0.12);
+  color: #fbbf24;
+  font-size: 12px;
+}
+
+.wm-ledger-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.wm-ledger-row {
+  display: grid;
+  grid-template-columns: 92px 48px 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  font-size: 13px;
+}
+
+.wm-ledger-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wm-ledger-price {
+  text-align: right;
+  font-weight: 700;
+}
+
+.wm-ledger-row.is-buy .wm-ledger-price {
+  color: #fca5a5;
+}
+
+.wm-ledger-row.is-sell .wm-ledger-price {
+  color: #86efac;
+}
+
+.wm-ledger-price small {
+  display: block;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* Petit écran : le type se lit à la couleur du montant, le titre garde la place. */
+@media (max-width: 520px) {
+  .wm-ledger-row {
+    grid-template-columns: 70px 30px minmax(0, 1fr) auto;
+  }
+
+  .wm-ledger-kind {
+    display: none;
+  }
+}
+
 .wm-gif-empty {
   width: 100%;
   padding: 28px 12px;

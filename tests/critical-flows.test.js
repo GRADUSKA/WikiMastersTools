@@ -690,6 +690,27 @@ test('la désactivation automatique arrête le lot et garde son récap sans doub
   assert.equal(h.requests.length,1);
 });
 
+test('la valeur estimée de Plus chères ne compte pas les cartes sans vente sur 30 jours', () => {
+  const document=documentFixture();
+  const fresh=harness(['features/core.js','features/price-ui.js','features/ranking.js'], {document,localStorage:storageFixture(),sessionStorage:storageFixture()});
+  const registry=fresh.window.__wmAverageFeatures, core=registry.core.create();
+  const runtime={core,settings:{isEnabled:() => true},priceLoader:{loadCacheForCards() {},isPending:() => false,isFresh:() => true},modalUi:{showInfoModal() {}}};
+  runtime.priceUi=registry.priceUi.create(runtime);
+  const ranking=registry.ranking.create(runtime);
+  const box=ranking.createCollectionValue([
+    {id:'a', rarity:'R', average:100, count:2, sales:{recent:3}},
+    {id:'b', rarity:'C', average:1000, count:1, sales:{recent:0}},
+    {id:'c', rarity:'R', average:50, count:1},
+    {id:'d', rarity:'C', average:Number.NaN, count:1}
+  ], {knownCards:4});
+  const text=box.textContent.replace(/\s/g,' ');
+  assert.match(text, /^Valeur estimée : 250 W/);
+  assert.match(text, /R 250/);
+  assert.doesNotMatch(text, /C 1 000/);
+  assert.match(text, /1 carte sans prix/);
+  assert.match(text, /1 carte sans vente \/ 30 j non comptée \(1 000 W\)/);
+});
+
 test('le récap natif évite de recréer le DOM quand les prix n’ont pas changé', () => {
   const document=documentFixture();
   const fresh=harness(['features/core.js','features/price-ui.js','features/packs.js'], {document,localStorage:storageFixture(),sessionStorage:storageFixture(),location:{pathname:'/pulls'}});
@@ -948,6 +969,233 @@ test('une carte que le Marché dit non possédée sort de la collection mémoris
   assert.equal(core.cardMetaById.get('sold').ownedCardId, null);
 });
 
+test('la liste « mine=1 » du Marché donne tes achats et tes ventes conclues', () => {
+  const h = harness(['bridge/core.js']);
+  h.window.fetch = async () => response({});
+  const core = h.window.__wmBridgeFeatures.bridgeCore.create();
+  const events = [];
+  h.window.addEventListener('wm-average-ledger', e => events.push(e.detail));
+  const sale = (id, status, price, at) => ({id, status, final_price:price, settled_at:at, card_id:'c-'+id, snapshot_rarity:'R', card:{wikipedia_title:'Titre '+id}});
+
+  core.emitLedger({auctions:[], won:[sale('a1','settled_sold',50,'2026-12-05T10:00:00Z')], history:[
+    sale('v1','settled_sold',190,'2026-12-04T10:00:00Z'),
+    {...sale('v2','cancelled',null,null), end_at:'2026-12-01T10:00:00Z'},
+    sale('v3','settled_unsold',null,'2026-12-03T10:00:00Z')
+  ], limit:'2', mine:true});
+  core.emitLedger({auctions:[], won:[sale('x','settled_sold',5,'2026-12-05T10:00:00Z')]});
+  // « Mes enchères » demande limit=1 : une liste de 50 achats reste une liste pleine.
+  core.emitLedger({won:Array.from({length:50}, (_, i) => sale('w'+i,'settled_sold',1,'2026-12-06T10:00:00Z')), history:[], limit:'1', mine:true});
+
+  assert.equal(events.length, 2);
+  const [detail, capped] = events;
+  assert.equal(detail.entries.map(e => `${e.id}:${e.kind}:${e.price}:${e.title}:${e.rarity}`).join(), 'a1:buy:50:Titre a1:R,v1:sell:190:Titre v1:R');
+  assert.equal(detail.full.buy, false);
+  assert.equal(detail.full.sell, false);
+  assert.equal(detail.oldest.sell, '2026-12-01T10:00:00.000Z');
+  assert.equal(capped.full.buy, true);
+});
+
+function ledgerApi() {
+  return harness(['features/ledger.js']).window.__wmAverageFeatures.ledger;
+}
+const ledgerEntry = (id, kind, price, at, cardId = 'c1', rarity = 'R', title = 'Carte') => ({id, kind, price, at, cardId, rarity, title});
+
+test('le journal garde les transactions sorties de la liste du site et ne compte rien deux fois', () => {
+  const {mergeLedger} = ledgerApi();
+  let ledger = mergeLedger(undefined, {entries:[
+    ledgerEntry('b1','buy',100,'2026-09-01T10:00:00.123456+00:00'),
+    ledgerEntry('b2','buy',40,'2026-10-01T10:00:00Z','c2')
+  ], full:{buy:false, sell:false}, oldest:{}}, 1000);
+  // Visite suivante : b1 n'est plus dans les 50 derniers, b2 revient, une nouvelle vente arrive.
+  ledger = mergeLedger(ledger, {entries:[
+    ledgerEntry('b2','buy',40,'2026-10-01T10:00:00Z','c2'),
+    ledgerEntry('s1','sell',250,'2026-10-02T10:00:00Z'),
+    {id:'bad', kind:'buy', price:'abc', at:'2026-10-02T10:00:00Z'},
+    {id:'bad2', kind:'gift', price:5, at:'2026-10-02T10:00:00Z'}
+  ], full:{buy:false, sell:false}, oldest:{}}, 2000);
+
+  assert.equal(Object.keys(ledger.entries).sort().join(), 'buy:b1,buy:b2,sell:s1');
+  assert.equal(ledger.entries['buy:b1'].at, '2026-09-01T10:00:00.123Z');
+  assert.equal(ledger.gaps.length, 0);
+  assert.equal(ledger.firstSeenAt, 1000);
+  assert.equal(ledger.updatedAt, 2000);
+
+  // Même id d'enchère vu en achat et en vente : deux lignes distinctes.
+  ledger = mergeLedger(ledger, {entries:[ledgerEntry('x','buy',5,'2026-10-03T10:00:00Z'), ledgerEntry('x','sell',9,'2026-10-03T11:00:00Z')]});
+  assert.equal(Object.keys(ledger.entries).length, 5);
+
+  // Un identifiant numérique reste lisible.
+  ledger = mergeLedger(ledger, {entries:[{...ledgerEntry('x','buy',5,'2026-10-03T12:00:00Z'), id:42}]});
+  assert.ok(ledger.entries['buy:42']);
+});
+
+test('un trou n’est signalé que si une liste pleine ne rejoint plus le relevé précédent', () => {
+  const {mergeLedger} = ledgerApi();
+  const at = iso => Date.parse(iso);
+  const capture = (oldest, full = {buy:true, sell:true}, entries = []) => ({entries, full, oldest});
+
+  // Premier relevé, même plein : rien avant, donc pas de trou. Dernière vente conclue le 01/09.
+  let ledger = mergeLedger(undefined, capture({buy:'2026-10-01T00:00:00Z', sell:'2026-10-01T00:00:00Z'}, undefined,
+    [ledgerEntry('s0','sell',10,'2026-09-01T00:00:00Z')]), at('2026-10-05T12:00:00Z'));
+  assert.equal(ledger.gaps.length, 0);
+  assert.equal(ledger.seenUntil.buy, '2026-10-05T12:00:00.000Z');
+
+  // Visite le lendemain, liste de ventes pleine d'annonces annulées, bien plus récentes que la dernière vente
+  // mais qui remontent avant le relevé d'hier : rien n'a pu échapper, pas de trou.
+  ledger = mergeLedger(ledger, capture({buy:'2026-10-02T00:00:00Z', sell:'2026-10-05T08:00:00Z'}), at('2026-10-06T12:00:00Z'));
+  assert.equal(ledger.gaps.length, 0);
+
+  // Dix jours sans passer sur le Marché, listes pleines plus récentes que le dernier relevé : deux trous.
+  ledger = mergeLedger(ledger, capture({buy:'2026-10-12T00:00:00Z', sell:'2026-10-14T00:00:00Z'}), at('2026-10-16T12:00:00Z'));
+  assert.equal(ledger.gaps.map(g => `${g.kind}:${g.from}:${g.to}`).join(),
+    'buy:2026-10-06T12:00:00.000Z:2026-10-12T00:00:00.000Z,sell:2026-10-06T12:00:00.000Z:2026-10-14T00:00:00.000Z');
+
+  // Le même relevé lu une deuxième fois ne crée pas de nouveau trou.
+  ledger = mergeLedger(ledger, capture({buy:'2026-10-12T00:00:00Z', sell:'2026-10-14T00:00:00Z'}), at('2026-10-16T12:05:00Z'));
+  assert.equal(ledger.gaps.length, 2);
+
+  // Liste qui n'est pas pleine : elle contient tout, pas de trou même après une longue absence.
+  ledger = mergeLedger(ledger, capture({buy:'2026-11-20T00:00:00Z', sell:'2026-11-20T00:00:00Z'}, {buy:false, sell:false}), at('2026-11-21T12:00:00Z'));
+  assert.equal(ledger.gaps.length, 2);
+
+  // Horloge du navigateur en retard de quelques minutes : pas de faux trou.
+  ledger = mergeLedger(ledger, capture({buy:'2026-11-21T12:05:00Z', sell:'2026-11-21T12:05:00Z'}), at('2026-11-21T12:06:00Z'));
+  assert.equal(ledger.gaps.length, 2);
+});
+
+test('acheter et vendre plusieurs fois la même carte donne une plus-value par revente', () => {
+  const {resaleMargins, entryKey} = ledgerApi();
+  const entries = [
+    ledgerEntry('b1','buy',100,'2026-10-01T10:00:00.000Z'),
+    ledgerEntry('b2','buy',300,'2026-10-02T10:00:00.000Z'),
+    ledgerEntry('s1','sell',250,'2026-10-03T10:00:00.000Z'),
+    ledgerEntry('s2','sell',200,'2026-10-04T10:00:00.000Z'),
+    ledgerEntry('s3','sell',90,'2026-10-05T10:00:00.000Z'),
+    // Autre rareté de la même carte : pas la même revente.
+    ledgerEntry('s4','sell',500,'2026-10-06T10:00:00.000Z','c1','UR'),
+    // Achat et vente à la même seconde : l'achat passe d'abord.
+    ledgerEntry('s5','sell',60,'2026-10-07T10:00:00.000Z','c5'),
+    ledgerEntry('b5','buy',50,'2026-10-07T10:00:00.000Z','c5'),
+    {...ledgerEntry('s6','sell',60,'2026-10-08T10:00:00.000Z'), cardId:null}
+  ];
+  const margins = resaleMargins(entries);
+  const marginOf = id => margins.get(entryKey(entries.find(e => e.id === id)))?.margin;
+  assert.equal(marginOf('s1'), 150);
+  assert.equal(marginOf('s2'), -100);
+  assert.equal(marginOf('s3'), undefined);
+  assert.equal(marginOf('s4'), undefined);
+  assert.equal(marginOf('s5'), 10);
+  assert.equal(marginOf('s6'), undefined);
+  assert.equal(margins.size, 3);
+});
+
+test('les filtres, le tri, le résumé et l’export du bilan', () => {
+  const {resaleMargins, filterEntries, sortEntries, summarize, toCsv} = ledgerApi();
+  const entries = [
+    ledgerEntry('b1','buy',100,'2026-10-01T10:00:00.000Z','c1','R','Élan'),
+    ledgerEntry('s1','sell',250,'2026-10-03T10:00:00.000Z','c1','R','Élan'),
+    ledgerEntry('b2','buy',1000,'2026-10-04T10:00:00.000Z','c2','L','=SOMME(A1)'),
+    ledgerEntry('s2','sell',30,'2026-10-05T10:00:00.000Z','c3','C','Pomme; "golden"')
+  ];
+  const margins = resaleMargins(entries);
+
+  assert.equal(filterEntries(entries, {query:'elan'}).length, 2);
+  assert.equal(filterEntries(entries, {query:'pomme golden'}).length, 1);
+  assert.equal(filterEntries(entries, {rarity:'L'}).map(e => e.id).join(), 'b2');
+  assert.equal(filterEntries(entries, {kind:'sell'}).map(e => e.id).join(), 's1,s2');
+  assert.equal(filterEntries(entries, {kind:'resale'}, margins).map(e => e.id).join(), 's1');
+  assert.equal(filterEntries(entries, {since:Date.parse('2026-10-04T00:00:00Z')}).map(e => e.id).join(), 'b2,s2');
+
+  assert.equal(sortEntries(entries, 'price-desc', margins).map(e => e.id).join(), 'b2,s1,b1,s2');
+  assert.equal(sortEntries(entries, 'date-asc', margins).map(e => e.id).join(), 'b1,s1,b2,s2');
+  assert.equal(sortEntries(entries, 'margin-desc', margins)[0].id, 's1');
+  assert.equal(sortEntries(entries, 'margin-asc', margins)[0].id, 's1');
+
+  const summary = summarize(entries, margins);
+  assert.equal(`${summary.spent}:${summary.earned}:${summary.bought}:${summary.sold}`, '1100:280:2:2');
+  assert.equal(`${summary.averageBuy}:${summary.averageSell}`, '550:140');
+  assert.equal(`${summary.biggestBuy.id}:${summary.biggestSell.id}`, 'b2:s1');
+  assert.equal(`${summary.resold}:${summary.resaleMargin}`, '1:150');
+  assert.equal(summary.byRarity.map(r => `${r.rarity}:${r.bought}/${r.spent}:${r.sold}/${r.earned}`).join(), 'L:1/1000:0/0,R:1/100:1/250,C:0/0:1/30');
+
+  const csv = toCsv(sortEntries(entries, 'date-asc', margins), margins);
+  const lines = csv.slice(1).split('\r\n');
+  assert.equal(csv[0], '﻿');
+  assert.equal(lines[0], 'Date;Type;Rareté;Carte;Montant (W);Plus-value (W);Enchère');
+  assert.equal(lines[1], '2026-10-01T10:00:00.000Z;Achat;R;Élan;-100;;b1');
+  assert.equal(lines[2], '2026-10-03T10:00:00.000Z;Vente;R;Élan;250;150;s1');
+  assert.equal(lines[3], "2026-10-04T10:00:00.000Z;Achat;L;'=SOMME(A1);-1000;;b2");
+  assert.equal(lines[4], '2026-10-05T10:00:00.000Z;Vente;C;"Pomme; ""golden""";30;;s2');
+});
+
+test('le solde WikiBidous relevé dans l’en-tête donne l’évolution sur la période', () => {
+  const {addBalance, parseBalance, balanceChange} = ledgerApi();
+  assert.equal(parseBalance('1 234'), 1234);
+  assert.equal(parseBalance(' 1 234 '), 1234);
+  assert.equal(parseBalance('229'), 229);
+  assert.equal(parseBalance(''), null);
+  assert.equal(parseBalance(undefined), null);
+  assert.equal(parseBalance('1,2 K'), null);
+  assert.equal(parseBalance('0'), null);
+
+  let ledger = addBalance(undefined, 100, Date.parse('2026-10-01T10:00:00Z'));
+  ledger = addBalance(ledger, 100, Date.parse('2026-10-02T10:00:00Z'));
+  ledger = addBalance(ledger, 250, Date.parse('2026-10-03T10:00:00Z'));
+  ledger = addBalance(ledger, -5, Date.parse('2026-10-04T10:00:00Z'));
+  ledger = addBalance(ledger, 180, Date.parse('2026-10-05T10:00:00Z'));
+  assert.equal(ledger.balances.map(p => p.balance).join(), '100,250,180');
+
+  const all = balanceChange(ledger.balances);
+  assert.equal(`${all.current}:${all.change}`, '180:80');
+  const recent = balanceChange(ledger.balances, Date.parse('2026-10-04T00:00:00Z'));
+  assert.equal(`${recent.change}:${recent.partial}`, '-70:false');
+  const tooOld = balanceChange(ledger.balances, Date.parse('2026-09-01T00:00:00Z'));
+  assert.equal(`${tooOld.change}:${tooOld.partial}:${tooOld.from}`, '80:true:2026-10-01T10:00:00.000Z');
+  assert.equal(balanceChange([]), null);
+});
+
+test('le journal du navigateur et la sauvegarde de l’extension se complètent sans rien perdre', () => {
+  const {unionLedgers, mergeLedger} = ledgerApi();
+  const {mergeLedgerBackup} = require('../bootstrap.js');
+  const browserCopy = mergeLedger(undefined, {entries:[ledgerEntry('b1','buy',100,'2026-10-01T10:00:00Z')]}, 5000);
+  const backup = mergeLedger(undefined, {entries:[ledgerEntry('s1','sell',250,'2026-10-02T10:00:00Z')]}, 3000);
+
+  const union = unionLedgers(browserCopy, backup);
+  assert.equal(Object.keys(union.entries).sort().join(), 'buy:b1,sell:s1');
+  assert.equal(union.firstSeenAt, 3000);
+  assert.equal(Object.keys(unionLedgers(undefined, backup).entries).join(), 'sell:s1');
+
+  // La sauvegarde ne rétrécit jamais : une copie vide ou invalide n'efface rien.
+  const saved = mergeLedgerBackup(backup, browserCopy);
+  assert.equal(Object.keys(saved.entries).sort().join(), 'buy:b1,sell:s1');
+  assert.equal(mergeLedgerBackup(saved, {entries:{}}).entries['sell:s1'].price, 250);
+  assert.equal(mergeLedgerBackup(saved, null), saved);
+  assert.equal(mergeLedgerBackup(saved, 'n importe quoi'), saved);
+  assert.equal(mergeLedgerBackup(null, null), null);
+
+  // Un script de la page ne peut ni réécrire un prix sauvegardé, ni glisser des lignes invalides,
+  // ni chasser l'historique du solde avec des dates dans le futur.
+  const now = Date.parse('2026-12-07T12:00:00Z');
+  const withBalance = mergeLedgerBackup(saved, {...saved, balances:[{at:'2026-12-01T10:00:00Z', balance:500}]}, now);
+  const spoofed = mergeLedgerBackup(withBalance, {
+    entries:{'sell:s1':{...saved.entries['sell:s1'], price:1}, junk:{id:'j', kind:'buy', price:'abc', at:'x'}, legacy:{id:'z', kind:'sell', price:7, at:'2026-12-02T10:00:00Z'}},
+    balances:[{at:'9999-01-01T00:00:00Z', balance:1}, {at:'zzz', balance:2}]
+  }, now);
+  assert.equal(spoofed.entries['sell:s1'].price, 250);
+  assert.equal(Object.keys(spoofed.entries).sort().join(), 'buy:b1,sell:s1,sell:z');
+  assert.equal(spoofed.balances.map(p => `${p.at}:${p.balance}`).join(), '2026-12-01T10:00:00.000Z:500');
+});
+
+test('une mise à jour du journal lit et écrit d’un coup, et une erreur l’annule', async () => {
+  const { data, indexedDB } = fakeIndexedDB();
+  const {core} = priceHarness({ indexedDB });
+  assert.equal((await core.updateStored('wm_test_key', (current) => ({v:(current?.v || 0) + 1}))).v, 1);
+  assert.equal((await core.updateStored('wm_test_key', (current) => ({v:(current?.v || 0) + 1}))).v, 2);
+  await assert.rejects(core.updateStored('wm_test_key', () => { throw new Error('boom'); }));
+  assert.equal(data.get('wm_test_key').v, 2);
+  assert.equal((await core.readStored('wm_test_key')).v, 2);
+});
+
 test('une page de collection du site met à jour les étiquettes et le favori mémorisés', async () => {
   const h = priceHarness();
   const {core} = h;
@@ -1135,13 +1383,17 @@ const sameCards = (actual, expected) => assert.equal(
   JSON.stringify(expected.map(card => Object.fromEntries(Object.entries(card).sort())))
 );
 
-// Juste ce que core.js utilise d'IndexedDB : open, transaction, get, put, delete.
+// Juste ce que core.js utilise d'IndexedDB : open, transaction (abort compris), get, put, delete.
 function fakeIndexedDB(entries = []) {
   const data = new Map(entries);
   const later = fn => Promise.resolve().then(fn);
   const db = { transaction() {
-    const tx = {};
-    const done = request => { later(() => tx.oncomplete()); return request; };
+    const tx = { aborted:false, abort() { tx.aborted = true; tx.error = new Error('aborted'); later(() => tx.onabort?.()); } };
+    const done = request => {
+      request.transaction = tx;
+      later(() => { request.onsuccess?.(); later(() => { if (!tx.aborted) tx.oncomplete(); }); });
+      return request;
+    };
     tx.objectStore = () => ({
       get: key => done({ result: structuredClone(data.get(key)) }),
       put: (value, key) => done(data.set(key, structuredClone(value)) && {}),

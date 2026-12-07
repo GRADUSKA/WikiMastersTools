@@ -70,6 +70,15 @@ paquet réel n'est consommé par ces tests.
 
 *Heure de Paris*
 
+- **07/12/2026 — v4.46.0** — Nouveau bouton « Bilan » dans la collection, pour suivre tes WikiBidous :
+  - à chaque passage sur le Marché (ou dans Mes enchères), l'extension relève tes derniers achats et ventes dans la réponse que le site charge déjà, sans requête de plus, et les garde dans un journal. Les transactions sorties de la liste du site (il n'en montre que 50 de chaque) restent dans le journal ;
+  - le journal est gardé dans le navigateur et recopié dans le stockage de l'extension : effacer les données du site ne le perd pas, chaque copie complète l'autre ;
+  - dépensé, gagné, solde du Marché, plus-value des reventes (une vente reprend l'achat le plus ancien de la même carte dans la même rareté, autant de fois qu'elle a été achetée), achat et vente moyens, plus gros achat et plus grosse vente, détail par rareté ;
+  - solde WikiBidous lu dans l'en-tête du site sur toutes les pages, et son évolution sur la période, tout compris (paquets, boutique, échanges, Marché) ;
+  - périodes 24 h, 7, 30, 90 jours ou tout ; filtres achats / ventes / reventes, rareté, recherche par titre (sans accents), tri par date, prix ou revente ; « Afficher plus » ; clic sur une carte pour ouvrir sa fiche ; export CSV des transactions filtrées. Les filtres sont retenus ;
+  - si tu ne passes pas sur le Marché pendant plusieurs jours, des transactions peuvent sortir de la liste du site avant d'être relevées : le bilan signale alors la période possiblement incomplète.
+
+  « Plus chères » : la valeur estimée ne compte plus les cartes sans aucune vente sur 30 jours (leur nombre et leur valeur écartée sont indiqués à côté). Les cartes dont le nombre de ventes est inconnu restent comptées. L'écart « sur 7 jours » repart de zéro avec ce nouveau calcul.
 - **25/11/2026 — v4.45.0** — Le récap « Prix moyens du paquet » se ferme quand tu cliques « Continuer » après la dernière carte, ou quand tu quittes la page des paquets, et ne revient pas quand tu y retournes.
 - **24/11/2026 — v4.44.0** — Profil d'un joueur : au survol d'une carte (vitrine ou collection), un bouton « ♡ Souhait » ouvre « Toutes les cartes » dans un nouvel onglet, cherche la carte et ouvre sa fiche : il ne reste qu'à cliquer « Ajouter à la liste de souhaits ». L'ajout reste un clic sur le bouton du site, l'extension n'écrit rien elle-même. Désactivable dans les paramètres (« Souhait depuis un profil »). « Plus chères » : les étiquettes et favoris ajoutés après le dernier chargement complet de la collection apparaissent dès que tu vois la carte dans ta collection (en la parcourant ou en la cherchant) : l'extension reprend leur état dans les pages que le site affiche, sans requête de plus.
 - **24/11/2026 — v4.43.0** — Ouverture d'un paquet : le récap « Prix moyens du paquet » apparaît dès la première carte retournée, et non plus seulement à la dernière. Il ne liste que les cartes déjà dévoilées, pour ne rien gâcher : un clic sur « Voir le prix » charge le prix de la carte que tu regardes.

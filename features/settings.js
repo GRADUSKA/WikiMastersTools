@@ -18,6 +18,7 @@
         marketplaceDeals: true,
         gifView: true,
         wishlistLink: true,
+        ledger: true,
         globalCollectionPrice: true,
         ranking: true,
         rankingSales: true,
@@ -55,6 +56,7 @@
             ['rankingSales', 'Mise en vente depuis le classement', 'Affiche les contrôles pour mettre directement une carte en vente depuis le classement.'],
             ['compactMode', 'Mode compact', 'Ajoute le bouton Compact dans les vues collection.'],
             ['gifView', 'Cartes GIF', 'Ajoute le bouton « GIFs » à la collection : affiche les cartes dont l’illustration du site est un GIF.'],
+            ['ledger', 'Bilan WikiBidous', 'Ajoute le bouton « Bilan » à la collection : achats et ventes relevés à chaque passage sur le Marché, et solde WikiBidous relevé sur toutes les pages, dans ce que le site affiche déjà.'],
             ['wishlistLink', 'Souhait depuis un profil', 'Ajoute « ♡ Souhait » sur les cartes du profil d’un joueur : ouvre la carte dans « Toutes les cartes », dans un nouvel onglet, pour l’ajouter à ta liste de souhaits.']
           ]
         },

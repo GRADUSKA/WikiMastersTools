@@ -195,19 +195,54 @@
           .catch((error) => console.debug('[WM Average] collection d’un autre onglet illisible', error));
       };
 
+      // Une base fermée (données du site effacées, autre version) ou une ouverture ratée est rouverte
+      // au prochain accès, au lieu de faire échouer toutes les écritures jusqu'au rechargement.
       function collectionStore(mode, run) {
-        collectionDb ||= new Promise((resolve, reject) => {
+        const opening = collectionDb ||= new Promise((resolve, reject) => {
           const open = indexedDB.open('wm_tools', 1);
           open.onupgradeneeded = () => open.result.createObjectStore('kv');
-          open.onsuccess = () => resolve(open.result);
+          open.onsuccess = () => {
+            const db = open.result;
+            db.onclose = db.onversionchange = () => {
+              db.close();
+              if (collectionDb === opening) collectionDb = null;
+            };
+            resolve(db);
+          };
           open.onerror = () => reject(open.error);
         });
-        return collectionDb.then((db) => new Promise((resolve, reject) => {
+        return opening.then((db) => new Promise((resolve, reject) => {
           const tx = db.transaction('kv', mode);
           const request = run(tx.objectStore('kv'));
           tx.oncomplete = () => resolve(request.result);
           tx.onerror = tx.onabort = () => reject(tx.error);
-        }));
+        })).catch((error) => {
+          if (collectionDb === opening) collectionDb = null;
+          throw error;
+        });
+      }
+
+      function readStored(key) {
+        return collectionStore('readonly', (store) => store.get(key));
+      }
+
+      // Lecture et écriture dans la même transaction : deux onglets ne s'écrasent pas.
+      // Renvoie la valeur enregistrée ; une erreur dans « update » annule la transaction.
+      function updateStored(key, update) {
+        let next;
+        return collectionStore('readwrite', (store) => {
+          const request = store.get(key);
+          request.onsuccess = () => {
+            try {
+              next = update(request.result);
+              store.put(next, key);
+            } catch (error) {
+              request.transaction.abort();
+              console.warn('[WM Average] mise à jour annulée', error);
+            }
+          };
+          return request;
+        }).then(() => next);
       }
 
       function saveCollection(entry) {
@@ -549,7 +584,7 @@
         isCacheEntryValid, cleanupPriceCacheOnceDaily, clearCaches, PRICE_PACE_KEY, PRICE_BLOCK_KEY,
         isContextInvalidatedError,
         reportError, mergeTags, registerCards, preserveOwnedMeta, isGifImage,
-        wait, waitFor, siteSearchInput, setSiteSearch
+        wait, waitFor, siteSearchInput, setSiteSearch, readStored, updateStored
       };
     }
   };

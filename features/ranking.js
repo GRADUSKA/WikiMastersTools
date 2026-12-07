@@ -11,7 +11,8 @@
       // Illustration du site uniquement : celle que tous les joueurs voient.
       const isGifCard = (card) => isGifImage(card.imageUrl);
       const SALE_SETTINGS_KEY = 'wm_ranking_sale_v1';
-      const COLLECTION_VALUE_KEY = 'wm_collection_value_v1';
+      // v2 : les cartes sans vente sur 30 jours ne comptent plus ; comparer avec l'ancien calcul fausserait l'écart.
+      const COLLECTION_VALUE_KEY = 'wm_collection_value_v2';
       const { formatAverage, chooseAverage } = runtime.priceUi;
       const pendingMarketplaceListings = new Map();
       const pendingBridgeRequests = new Map();
@@ -269,13 +270,21 @@
       function createCollectionValue(rows, status) {
         let total = 0;
         let priced = 0;
+        let unsold = 0;
+        let unsoldValue = 0;
         const byRarity = new Map();
 
         for (const row of rows) {
           if (!Number.isFinite(row.average)) continue;
           const value = row.average * (Number(row.count) || 1);
-          total += value;
           priced += 1;
+          // Personne ne l'a achetée en 30 jours : son vieux prix ne dit pas ce qu'elle vaut.
+          if (row.sales && !(Number(row.sales.recent) > 0)) {
+            unsold += 1;
+            unsoldValue += value;
+            continue;
+          }
+          total += value;
           byRarity.set(row.rarity, (byRarity.get(row.rarity) || 0) + value);
         }
 
@@ -285,7 +294,8 @@
 
         const box = document.createElement('div');
         box.className = 'wm-ranking-value';
-        box.title = 'Prix moyen des ventes × exemplaires possédés, pour les cartes dont le prix est chargé';
+        box.title = 'Prix moyen des ventes × exemplaires possédés, pour les cartes dont le prix est chargé, ' +
+          'sans celles qui n’ont eu aucune vente en 30 jours';
 
         const totalEl = document.createElement('strong');
         totalEl.textContent = `Valeur estimée : ${formatAverage(Math.round(total))} W`;
@@ -305,6 +315,10 @@
 
         const unpriced = Math.max(0, (Number(status.knownCards) || 0) - priced);
         if (unpriced) addPart(`${formatAverage(unpriced)} carte${unpriced > 1 ? 's' : ''} sans prix`);
+        if (unsold) {
+          addPart(`${formatAverage(unsold)} carte${unsold > 1 ? 's' : ''} sans vente / 30 j non comptée${unsold > 1 ? 's' : ''} ` +
+            `(${formatAverage(Math.round(unsoldValue))} W)`);
+        }
 
         if (weekAgo > 0 && allPriced) {
           const change = (total - weekAgo) / weekAgo * 100;
@@ -1154,7 +1168,7 @@
       });
 
 
-      return { openRankingModal, onPriceUpdated };
+      return { openRankingModal, onPriceUpdated, createCollectionValue };
     }
   };
 })();
