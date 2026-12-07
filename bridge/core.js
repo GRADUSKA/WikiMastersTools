@@ -166,8 +166,17 @@
           const id = auction?.card_id || auction?.card?.id;
           if (id && typeof auction.owned === 'boolean') owned[id] = auction.owned;
         }
+        // Tes achats encore possédés, dans la rareté achetée : de quoi compléter la collection mémorisée.
+        const bought = (Array.isArray(json?.won) ? json.won : [])
+          .filter((auction) => auction?.owned === true && (auction.card_id || auction.card?.id) && auction.card?.wikipedia_title)
+          .map((auction) => ({
+            id: auction.card_id || auction.card.id,
+            title: auction.card.wikipedia_title,
+            rarity: auction.snapshot_rarity || auction.card.rarity || null,
+            imageUrl: auction.card.image_url || null
+          }));
         if (Object.keys(owned).length) {
-          window.dispatchEvent(new CustomEvent('wm-average-ownership', { detail: { owned } }));
+          window.dispatchEvent(new CustomEvent('wm-average-ownership', { detail: { owned, bought } }));
         }
       }
 

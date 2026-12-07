@@ -70,6 +70,7 @@ paquet réel n'est consommé par ces tests.
 
 *Heure de Paris*
 
+- **07/12/2026 — v4.47.0** — La collection mémorisée se complète toute seule : une carte obtenue depuis le dernier chargement complet (achat au Marché, échange) y entre dès que tu la vois dans ta collection, avec ses nouveaux exemplaires et son illustration actuelle. Elle apparaît alors dans « GIFs » (si son illustration est un GIF) et dans « Plus chères ». Une carte achetée au Marché et encore possédée y entre même sans être vue dans la collection, dès ton passage sur le Marché (dans la rareté achetée). Sans requête de plus : l'extension lit les pages que le site affiche.
 - **07/12/2026 — v4.46.0** — Nouveau bouton « Bilan » dans la collection, pour suivre tes WikiBidous :
   - à chaque passage sur le Marché (ou dans Mes enchères), l'extension relève tes derniers achats et ventes dans la réponse que le site charge déjà, sans requête de plus, et les garde dans un journal. Les transactions sorties de la liste du site (il n'en montre que 50 de chaque) restent dans le journal ;
   - le journal est gardé dans le navigateur et recopié dans le stockage de l'extension : effacer les données du site ne le perd pas, chaque copie complète l'autre ;

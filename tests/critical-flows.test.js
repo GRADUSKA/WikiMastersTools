@@ -1222,6 +1222,66 @@ test('une page de collection du site met à jour les étiquettes et le favori m�
   assert.equal(core.readCollection().fetchedAt, 123);
 });
 
+test('une carte achetée au Marché et encore possédée entre dans la collection mémorisée', async () => {
+  const bridge = harness(['bridge/core.js']);
+  bridge.window.fetch = async () => response({});
+  const bridgeCore = bridge.window.__wmBridgeFeatures.bridgeCore.create();
+  const details = [];
+  bridge.window.addEventListener('wm-average-ownership', e => details.push(e.detail));
+  const auction = (id, cardId, owned, title) => ({id, card_id:cardId, owned, status:'settled_sold', snapshot_rarity:'SR', card:{wikipedia_title:title, image_url:`https://x.test/${cardId}.gif`, rarity:'C'}});
+  bridgeCore.emitOwnership({mine:true, won:[auction('a1','new',true,'Nouvelle'), auction('a2','resold',false,'Revendue'), auction('a3','old',true,'Ancienne')], history:[], selling:[]});
+  assert.equal(details[0].bought.map(c => `${c.id}:${c.title}:${c.rarity}:${c.imageUrl}`).join(),
+    'new:Nouvelle:SR:https://x.test/new.gif,old:Ancienne:SR:https://x.test/old.gif');
+
+  const h = priceHarness();
+  const {core} = h;
+  await core.collectionReady;
+  core.storageSet({[core.ALL_COLLECTION_KEY]:{fetchedAt:123, complete:true, cards:[
+    {...card, id:'old', title:'Ancienne', ownedCardId:'o1', ownedCardIds:['o1'], count:2, tags:[], starred:true},
+    {...card, id:'resold', title:'Revendue', ownedCardId:'o2', ownedCardIds:['o2'], count:1, tags:[], starred:false}
+  ]}});
+  h.send('wm-average-ownership', details[0]);
+  await flush();
+
+  const byId = new Map(core.readCollection().cards.map(c => [c.id, c]));
+  assert.equal([...byId.keys()].sort().join(), 'new,old');
+  assert.equal(`${byId.get('new').title}:${byId.get('new').rarity}:${byId.get('new').ownedCardIds.length}:${byId.get('new').count}`, 'Nouvelle:SR:0:1');
+  assert.equal(core.isGifImage(byId.get('new').imageUrl), true);
+  assert.equal(`${byId.get('old').count}:${byId.get('old').starred}`, '2:true');
+  assert.equal(core.readCollection().fetchedAt, 123);
+});
+
+test('une carte obtenue depuis le chargement complet entre dans la collection mémorisée quand le site l’affiche', async () => {
+  const h = priceHarness();
+  const {core} = h;
+  await core.collectionReady;
+  const gif = 'https://upload.wikimedia.org/wikipedia/commons/4/46/Comb_sort_demo.gif?utm_source=fr.wikipedia.org';
+  core.storageSet({[core.ALL_COLLECTION_KEY]:{fetchedAt:123, complete:true, cards:[
+    {...card, id:'old', ownedCardId:'o1', ownedCardIds:['o1'], count:1, imageUrl:'https://x.test/a.png', tags:[], starred:false},
+    {...card, id:'pair', ownedCardId:'o2', ownedCardIds:['o2'], count:1, imageUrl:'https://x.test/b.png', tags:[], starred:false},
+    {...card, id:'untouched', ownedCardId:'o9', ownedCardIds:['o9'], count:1, imageUrl:null, tags:[], starred:false}
+  ]}});
+
+  h.send('wm-average-collection', {cards:[
+    {...card, id:'peigne', title:'Tri à peigne', ownedCardId:'n1', ownedCardIds:['n1'], count:1, imageUrl:gif, tags:[], starred:false, wikipediaUrl:'https://fr.wikipedia.org/wiki/Tri_%C3%A0_peigne'},
+    {...card, id:'old', ownedCardId:'o1', ownedCardIds:['o1'], count:1, imageUrl:gif, tags:[], starred:false},
+    {...card, id:'pair', ownedCardId:'o3', ownedCardIds:['o3'], count:1, imageUrl:'https://x.test/b.png', tags:[], starred:false}
+  ]});
+  await flush();
+
+  const stored = core.readCollection();
+  const byId = new Map(stored.cards.map(c => [c.id, c]));
+  assert.equal(stored.cards.length, 4);
+  assert.equal(stored.fetchedAt, 123);
+  assert.equal(byId.get('peigne').title, 'Tri à peigne');
+  assert.equal(core.isGifImage(byId.get('peigne').imageUrl), true);
+  assert.equal('wikipediaUrl' in byId.get('peigne'), false);
+  assert.equal(byId.get('old').imageUrl, gif);
+  assert.equal(byId.get('pair').ownedCardIds.join(), 'o2,o3');
+  assert.equal(byId.get('pair').count, 2);
+  assert.equal(byId.get('untouched').ownedCardIds.join(), 'o9');
+});
+
 test('une moyenne de 0 n’est pas traitée comme une carte bon marché', () => {
   const h = loaderHarness();
   h.loader.loadCacheForCards([{...card,id:'r0',rarity:'R'}], {manual:true});

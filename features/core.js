@@ -499,52 +499,121 @@
         storageSet({ [ALL_COLLECTION_KEY]: { ...entry, cards: entry.cards.filter((card) => !gone.has(card?.id)) } });
       }
 
+      // Une carte achetée au Marché et encore possédée entre dans la collection mémorisée, sans attendre
+      // qu'elle soit vue dans la collection. Son exemplaire n'est pas connu ici : il le sera à ce moment-là.
+      async function addBoughtCards(cards) {
+        if (!cards.length) return;
+        await collectionReady;
+        const entry = readCollection();
+        if (!Array.isArray(entry?.cards)) return;
+        const known = new Set(entry.cards.map((card) => card?.id));
+        const added = [...new Map(cards
+          .filter((card) => card?.id && card.title && !known.has(card.id))
+          .map((card) => [card.id, card])).values()];
+        if (!added.length) return;
+        storageSet({
+          [ALL_COLLECTION_KEY]: {
+            ...entry,
+            cards: [...entry.cards, ...added.map((card) => ({
+              id: card.id,
+              title: card.title,
+              rarity: card.rarity || null,
+              imageUrl: card.imageUrl || null,
+              ownedCardId: null,
+              ownedCardIds: [],
+              count: 1,
+              starred: false,
+              tags: []
+            }))]
+          }
+        });
+      }
+
       window.addEventListener('wm-average-ownership', (event) => {
         const owned = event.detail?.owned || {};
+        const bought = Array.isArray(event.detail?.bought) ? event.detail.bought : [];
         forgetUnownedCards(Object.keys(owned).filter((id) => owned[id] === false))
+          .then(() => addBoughtCards(bought.filter((card) => owned[card?.id] !== false)))
           .catch((error) => reportError('collection', error));
       });
 
-      // Le site enregistre étiquettes et favori sans réponse lisible : chaque page de collection
-      // qu'il affiche donne leur état actuel, qui remplace celui du dernier chargement complet.
-      // Seulement si la page montre tous les exemplaires connus : sinon on ajoute sans rien retirer.
-      async function refreshStoredMarks(cards) {
+      // Chaque page de collection que le site affiche ne montre que tes cartes, dans leur état actuel :
+      // - étiquettes et favori remplacent ceux du dernier chargement complet, si la page montre tous
+      //   les exemplaires connus (sinon on ajoute sans rien retirer) ;
+      // - une carte obtenue depuis (achat, échange) est ajoutée, avec ses exemplaires et son illustration.
+      // Rien n'est retiré ici : une carte vendue sort de la collection par forgetUnownedCards.
+      async function refreshStoredCards(cards) {
         const seen = new Map();
         for (const card of cards) {
+          if (!card?.id || !card.title) continue;
           const previous = seen.get(card.id);
           const copies = Array.isArray(card.ownedCardIds) ? card.ownedCardIds : [];
           seen.set(card.id, previous
             ? {
-                copies: [...previous.copies, ...copies],
+                ...previous,
+                copies: [...new Set([...previous.copies, ...copies])],
+                count: previous.count + (Number(card.count) || 1),
                 starred: previous.starred || card.starred === true,
                 tags: mergeTags(previous.tags, card.tags)
               }
-            : { copies, starred: card.starred === true, tags: mergeTags(card.tags) });
+            : {
+                card,
+                copies: [...new Set(copies)],
+                count: Number(card.count) || 1,
+                starred: card.starred === true,
+                tags: mergeTags(card.tags)
+              });
         }
+        if (!seen.size) return;
 
         await collectionReady;
         const entry = readCollection();
-        if (!Array.isArray(entry?.cards) || !entry.cards.some((card) => seen.has(card?.id))) return;
+        if (!Array.isArray(entry?.cards)) return;
 
         let changed = false;
         const next = entry.cards.map((card) => {
           const fresh = seen.get(card?.id);
           if (!fresh) return card;
+          seen.delete(card.id);
           const known = Array.isArray(card.ownedCardIds) ? card.ownedCardIds : [];
           const whole = known.every((id) => fresh.copies.includes(id));
           const tags = whole ? fresh.tags : mergeTags(card.tags, fresh.tags);
           const starred = whole ? fresh.starred : Boolean(card.starred || fresh.starred);
-          if (starred === Boolean(card.starred) && JSON.stringify(tags) === JSON.stringify(mergeTags(card.tags))) return card;
+          const ownedCardIds = [...new Set([...known, ...fresh.copies])];
+          const count = Math.max(Number(card.count) || 1, ownedCardIds.length, whole ? fresh.count : 0);
+          const imageUrl = fresh.card.imageUrl || card.imageUrl || null;
+          if (
+            starred === Boolean(card.starred) &&
+            JSON.stringify(tags) === JSON.stringify(mergeTags(card.tags)) &&
+            ownedCardIds.length === known.length &&
+            count === (Number(card.count) || 1) &&
+            imageUrl === (card.imageUrl || null)
+          ) return card;
           changed = true;
-          return { ...card, tags, starred };
+          return {
+            ...card, tags, starred, ownedCardIds, count, imageUrl,
+            ownedCardId: card.ownedCardId || ownedCardIds[0] || null
+          };
         });
+
+        for (const fresh of seen.values()) {
+          changed = true;
+          next.push(toStoredCard({
+            ...fresh.card,
+            ownedCardId: fresh.copies[0] || fresh.card.ownedCardId || null,
+            ownedCardIds: fresh.copies,
+            count: Math.max(fresh.count, fresh.copies.length),
+            starred: fresh.starred,
+            tags: fresh.tags
+          }));
+        }
         if (changed) storageSet({ [ALL_COLLECTION_KEY]: { ...entry, cards: next } });
       }
 
       window.addEventListener('wm-average-collection', (event) => {
         const cards = event.detail?.cards;
         if (!Array.isArray(cards) || !cards.length) return;
-        refreshStoredMarks(cards).catch((error) => reportError('étiquettes', error));
+        refreshStoredCards(cards).catch((error) => reportError('collection', error));
       });
 
       // Fin du chemin seulement : la vignette PNG d'un fichier « x.gif » n'est pas animée,
