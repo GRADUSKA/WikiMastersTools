@@ -70,6 +70,19 @@ paquet réel n'est consommé par ces tests.
 
 *Heure de Paris*
 
+- **09/12/2026 — v4.48.0** — Familles : nouvelle famille intégrée « Liste de souhaits », en tête de la page, qui se remplit toute seule depuis ta liste de souhaits du site :
+  - au passage : chaque page de ta liste de souhaits que tu parcours dans « Toutes les cartes » (filtre « Liste de souhaits ») met la famille à jour, sans requête de plus ;
+  - « Actualiser » relit toute la liste (une page toutes les 1,5 s) et retire les cartes que tu en as enlevées ;
+  - cartes possédées et manquantes, « Marché des manquantes » pour trouver celles en vente, export ;
+  - sous chaque carte manquante, les amis qui la possèdent et dans quelle rareté, avec un filtre « Chez un ami », pour savoir à qui proposer un échange.
+  La famille ne se modifie pas à la main : ajoute ou retire des cartes de ta liste de souhaits sur le site (ou avec « ♡ Souhait » depuis un profil).
+
+  Toutes les familles affichent maintenant les prix moyens : badge de prix sur chaque carte (« Voir le prix » pour le charger d'un clic), valeur de tes cartes, coût estimé des cartes manquantes, et tri par prix.
+
+  « Rechercher toutes les manquantes » (mode Marché) corrigée :
+  - une carte n'est plus déclarée « aucune annonce » quand le mot-clé cherché donnait trop de résultats pour tous les lire : avant, une carte en vente au-delà de la 3e page de résultats passait pour introuvable ;
+  - les mots-clés sont choisis au fur et à mesure parmi les cartes encore à vérifier, cherchés tels quels (« metal americain » plutôt que « americain »), et une carte au titre court est cherchée par son titre ;
+  - au plus 40 requêtes par clic ; « Continuer la recherche » reprend les cartes restantes, au lieu d'en laisser une partie jamais cherchée.
 - **07/12/2026 — v4.47.0** — La collection mémorisée se complète toute seule : une carte obtenue depuis le dernier chargement complet (achat au Marché, échange) y entre dès que tu la vois dans ta collection, avec ses nouveaux exemplaires et son illustration actuelle. Elle apparaît alors dans « GIFs » (si son illustration est un GIF) et dans « Plus chères ». Une carte achetée au Marché et encore possédée y entre même sans être vue dans la collection, dès ton passage sur le Marché (dans la rareté achetée). Sans requête de plus : l'extension lit les pages que le site affiche.
 - **07/12/2026 — v4.46.0** — Nouveau bouton « Bilan » dans la collection, pour suivre tes WikiBidous :
   - à chaque passage sur le Marché (ou dans Mes enchères), l'extension relève tes derniers achats et ventes dans la réponse que le site charge déjà, sans requête de plus, et les garde dans un journal. Les transactions sorties de la liste du site (il n'en montre que 50 de chaque) restent dans le journal ;

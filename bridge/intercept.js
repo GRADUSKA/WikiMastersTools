@@ -5,7 +5,7 @@
     create(runtime) {
       const {
         originalFetch, emitCollection, isMarketplaceDetailApi, isMarketplaceListApi, isPacksOpenApi,
-        isMarketplaceFeedApi, emitOwnership, emitLedger,
+        isMarketplaceFeedApi, emitOwnership, emitLedger, isWishlistCardsApi, emitWishlistPage,
         isTradesApi, isGlobalCardsApi,
         getGlobalCollectionSummaryCardId, emitGlobalCollectionInspectedCard,
         emitTrades, fetchTrades,
@@ -40,6 +40,8 @@
               }).catch(() => {});
             } else if (url && isPacksOpenApi(url)) {
               response.clone().json().then(emitPackOpened).catch(() => {});
+            } else if (url && isWishlistCardsApi(url) && method.toUpperCase() === 'GET') {
+              response.clone().json().then((json) => emitWishlistPage(url, json)).catch(() => {});
             }
           } catch (_) {}
         }).catch(() => {
@@ -68,7 +70,8 @@
               isTradesApi(this.__wmUrl) ||
               isMarketplaceDetailApi(this.__wmUrl) ||
               isMarketplaceFeedApi(this.__wmUrl) ||
-              isPacksOpenApi(this.__wmUrl)
+              isPacksOpenApi(this.__wmUrl) ||
+              isWishlistCardsApi(this.__wmUrl)
             )
           ) {
             this.addEventListener('load', () => {
@@ -95,6 +98,8 @@
                   if (isMarketplaceListApi(this.__wmUrl)) emitMarketplaceList(json);
                 } else if (isPacksOpenApi(this.__wmUrl)) {
                   emitPackOpened(json);
+                } else if (isWishlistCardsApi(this.__wmUrl)) {
+                  emitWishlistPage(this.__wmUrl, json);
                 }
               } catch (_) {}
             }, { once: true });

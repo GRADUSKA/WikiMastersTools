@@ -1,7 +1,62 @@
 (() => {
   const registry = window.__wmAverageFeatures ||= {};
 
+  // Une page de ta liste de souhaits telle que le site l'envoie : la carte, si tu la possèdes,
+  // et les amis qui l'ont (avec leurs raretés).
+  function mapWishlistPage(page, now = Date.now()) {
+    const ownedCounts = new Map();
+    for (const id of Array.isArray(page?.ownedCardIds) ? page.ownedCardIds : []) {
+      if (id) ownedCounts.set(id, (ownedCounts.get(id) || 0) + 1);
+    }
+    const friendOwners = page?.friendOwners && typeof page.friendOwners === 'object' ? page.friendOwners : {};
+    const number = (value) => (Number.isFinite(Number(value)) && value !== null && value !== '' ? Number(value) : null);
+
+    return (Array.isArray(page?.cards) ? page.cards : []).map((raw) => {
+      const id = raw?.id;
+      const title = raw?.wikipedia_title || raw?.title;
+      if (!id || !title) return null;
+      const ownedCount = ownedCounts.get(id) || 0;
+      const friends = (Array.isArray(friendOwners[id]) ? friendOwners[id] : [])
+        .filter((friend) => friend?.username)
+        .map((friend) => ({
+          username: String(friend.username),
+          rarities: (Array.isArray(friend.rarities) ? friend.rarities : []).filter((rarity) => typeof rarity === 'string')
+        }));
+      return {
+        id,
+        title,
+        rarity: raw.rarity || null,
+        category: raw.category || null,
+        imageUrl: raw.image_url || null,
+        wikipediaUrl: raw.wikipedia_url || null,
+        atk: number(raw.atk),
+        def: number(raw.def),
+        owned: ownedCount > 0,
+        ownedCount,
+        ownershipCheckedAt: now,
+        friends
+      };
+    }).filter(Boolean);
+  }
+
+  // Les pages vues au passage ajoutent ou mettent à jour des cartes ; seule une relecture complète
+  // (« Actualiser ») remplace la liste et retire les cartes enlevées de la liste de souhaits.
+  function mergeWishlist(saved, cards, { total = null, replace = false, now = Date.now() } = {}) {
+    const byId = new Map(replace ? [] : (Array.isArray(saved?.cards) ? saved.cards : []).map((card) => [card.id, card]));
+    for (const card of cards) byId.set(card.id, card);
+    return {
+      cards: [...byId.values()].sort((a, b) => a.title.localeCompare(b.title, 'fr')),
+      total: Number.isFinite(total) ? total : (Number.isFinite(saved?.total) ? saved.total : null),
+      refreshedAt: replace ? now : (Number(saved?.refreshedAt) || 0),
+      ownershipUpdatedAt: now,
+      updatedAt: now
+    };
+  }
+
   registry.themeTracker = {
+    mapWishlistPage,
+    mergeWishlist,
+
     create(runtime) {
       const {
         readLocalValue,
@@ -22,13 +77,23 @@
       const OWNERSHIP_COVERAGE_TARGET = 0.95;
       const MAX_MARKET_PAGES_PER_CARD = 3;
       const MARKET_PAGE_SIZE = 50;
-      const MARKET_BATCH_RETRIES = 0;
-      const MARKET_BATCH_RETRY_DELAY = 5000;
+      // Recherche de toutes les manquantes : au plus 40 requêtes par clic (une page toutes les 1,5 s,
+      // soit une minute environ), puis « Continuer » reprend les cartes restantes.
+      const MARKET_RUN_REQUESTS = 40;
+      // Un mot-clé dont les résultats dépassent 4 pages est trop large pour prouver quoi que ce soit.
+      const MARKET_KEYWORD_PAGES = 4;
+      const MARKET_RUN_FAILURES = 3;
+      // Famille intégrée, tenue par le site : gardée à part des familles créées à la main.
+      const WISHLIST_ID = 'wishlist';
+      const WISHLIST_KEY = 'wm_wishlist_family_v1';
+      const WISHLIST_PAGE_SIZE = 50;
+      const WISHLIST_MAX_PAGES = 40;
 
       let activeFamilyId = null;
       let editingFamilyId = null;
       let marketFamilyId = null;
       let currentFilter = 'all';
+      let currentSort = 'title';
       let visibleCount = CARD_BATCH;
       let searchState = createEmptySearchState();
       let wholeWord = false;
@@ -163,11 +228,38 @@
         );
       }
 
+      function readWishlistFamily() {
+        const saved = readLocalValue(WISHLIST_KEY);
+        return {
+          id: WISHLIST_ID,
+          name: 'Liste de souhaits',
+          builtin: true,
+          coverCardId: null,
+          cards: Array.isArray(saved?.cards) ? saved.cards.filter((card) => card?.id && card?.title) : [],
+          total: Number.isFinite(saved?.total) ? saved.total : null,
+          refreshedAt: Number(saved?.refreshedAt) || 0,
+          ownershipUpdatedAt: Number(saved?.ownershipUpdatedAt) || 0,
+          updatedAt: Number(saved?.updatedAt) || 0
+        };
+      }
+
+      function writeWishlistFamily(family) {
+        const { cards, total, refreshedAt, ownershipUpdatedAt, updatedAt } = family;
+        if (!writeLocalValue(WISHLIST_KEY, { cards, total, refreshedAt, ownershipUpdatedAt, updatedAt })) {
+          throw new Error('Impossible d’enregistrer la liste de souhaits : le stockage local du navigateur est plein.');
+        }
+      }
+
       function getFamily(id) {
+        if (id === WISHLIST_ID) return readWishlistFamily();
         return readFamilies().find((item) => item.id === id) || null;
       }
 
       function saveFamily(family) {
+        if (family.id === WISHLIST_ID) {
+          writeWishlistFamily(family);
+          return;
+        }
         const families = readFamilies();
         const index = families.findIndex((item) => item.id === family.id);
         if (index >= 0) families[index] = family;
@@ -798,32 +890,19 @@
         };
       }
 
-      function marketplaceQueryForCoverageKeyword(keyword) {
-        const tokens = normalize(keyword)
-          .split(' ')
-          .filter((token) =>
-            token.length >= 4 &&
-            !OWNERSHIP_STOPWORDS.has(token) &&
-            !/^\d+$/.test(token)
-          );
-
-        if (!tokens.length) return String(keyword || '').trim();
-        if (tokens.length === 1) return tokens[0];
-
-        // Le Marketplace tolère mieux une recherche courte. Comme les
-        // résultats sont ensuite validés par card_id, on peut élargir sans
-        // créer de faux positif.
-        return [...tokens].sort((a, b) => b.length - a.length)[0];
-      }
-
-      async function searchMarketplaceQuery(query, missingIds) {
+      // Lit les annonces d'une recherche du site. « complete » dit si toutes les pages ont été lues :
+      // sinon, une carte absente des résultats peut quand même être en vente plus loin.
+      async function readMarketplaceQuery(query, wantedIds, maxPages) {
         const listingsById = new Map();
+        let complete = false;
+        let requests = 0;
 
-        for (let page = 1; page <= MAX_MARKET_PAGES_PER_CARD; page += 1) {
+        for (let page = 1; page <= maxPages; page += 1) {
           const json = await fetchJson(
             `/api/marketplace?page=${page}&limit=${MARKET_PAGE_SIZE}&sort=recent&q=${encodeURIComponent(query)}`,
             { credentials: 'include' }
           );
+          requests += 1;
 
           const auctions = Array.isArray(json?.auctions) ? json.auctions : [];
 
@@ -832,7 +911,7 @@
             if (
               !auction?.id ||
               !cardId ||
-              !missingIds.has(cardId) ||
+              !wantedIds.has(cardId) ||
               (auction.status && auction.status !== 'active')
             ) {
               continue;
@@ -841,149 +920,160 @@
             listingsById.set(auction.id, auction);
           }
 
-          if (json?.hasMore === false || auctions.length < MARKET_PAGE_SIZE) break;
-          await wait(PAGE_GAP_MS);
+          if (json?.hasMore === false || auctions.length < MARKET_PAGE_SIZE) {
+            complete = true;
+            break;
+          }
+          if (page < maxPages) await wait(PAGE_GAP_MS);
         }
 
-        return [...listingsById.values()];
+        return { listings: [...listingsById.values()], complete, requests };
       }
 
-      async function searchMarketplaceQueryWithRetry(query, missingIds, onRetry) {
-        let lastError = null;
+      async function searchMarketplaceQuery(query, missingIds) {
+        return (await readMarketplaceQuery(query, missingIds, MAX_MARKET_PAGES_PER_CARD)).listings;
+      }
 
-        for (let attempt = 0; attempt <= MARKET_BATCH_RETRIES; attempt += 1) {
-          if (attempt > 0) {
-            onRetry?.(attempt, MARKET_BATCH_RETRIES, MARKET_BATCH_RETRY_DELAY);
-            await wait(MARKET_BATCH_RETRY_DELAY);
-          }
+      // La recherche du site est une sous-chaîne, sans accents, du titre suivi de la catégorie :
+      // « metal americain » trouve « groupe de metal américain », pas « americain metal ».
+      // Une carte est donc sûrement dans les résultats d'un mot-clé contenu dans ce texte.
+      function marketplaceCandidates(cards) {
+        const corpusById = new Map(cards.map((card) => [card.id, ownershipCorpus(card)]));
+        const candidates = new Map();
 
-          try {
-            return await searchMarketplaceQuery(query, missingIds);
-          } catch (error) {
-            lastError = error;
+        const add = (raw, kind) => {
+          const keyword = normalize(raw);
+          if (keyword.length < SEARCH_MIN_LENGTH || candidates.has(keyword)) return;
+          const ids = new Set();
+          for (const [id, corpus] of corpusById) {
+            if (corpus.includes(keyword)) ids.add(id);
           }
+          if (ids.size) candidates.set(keyword, { keyword, ids, kind });
+        };
+
+        for (const card of cards) {
+          const titleTokens = tokenizeOwnershipText(card.title);
+          const categoryTokens = tokenizeOwnershipText(card.category);
+          for (const tokens of [titleTokens, categoryTokens]) {
+            for (const token of tokens) add(token, 'word');
+            for (let index = 0; index < tokens.length - 1; index += 1) add(`${tokens[index]} ${tokens[index + 1]}`, 'phrase');
+          }
+          // Le titre entier : seul recours pour « OXT » ou « .bat », et la requête la plus précise.
+          add(String(card.title || '').replace(/\s*\([^)]*\)\s*$/, ''), 'title');
         }
 
-        throw lastError || new Error('Recherche Marketplace impossible');
+        return [...candidates.values()];
+      }
+
+      // Le mot-clé qui vérifie le plus de cartes restantes ; à égalité, le plus précis.
+      function pickMarketplaceKeyword(candidates, remainingIds, tooBroad) {
+        let best = null;
+        for (const candidate of candidates) {
+          if (tooBroad.has(candidate.keyword)) continue;
+          let gain = 0;
+          for (const id of candidate.ids) if (remainingIds.has(id)) gain += 1;
+          if (!gain) continue;
+          const score = gain + (candidate.kind === 'title' ? 0.5 : candidate.kind === 'phrase' ? 0.25 : 0);
+          if (!best || score > best.score) best = { ...candidate, score, gain };
+        }
+        return best;
       }
 
       async function searchAllMissingMarketplace(family) {
-        const missingCards = (family?.cards || []).filter((card) => card.owned === false);
+        const missingCards = (family?.cards || []).filter((card) => card.owned === false && card.id && card.title);
         if (!missingCards.length) return;
 
-        const plan = buildOwnershipKeywords(missingCards);
-        const keywords = plan.keywords;
+        // On reprend là où le clic précédent s'est arrêté ; tout est déjà vérifié : on recommence.
+        let targets = missingCards.filter((card) => !marketCardState(card.id).searchedAt);
+        if (!targets.length) {
+          marketState = createEmptyMarketState(family.id);
+          targets = missingCards;
+        }
 
-        if (!keywords.length) {
+        const missingIds = new Set(missingCards.map((card) => card.id));
+        const remainingIds = new Set(targets.map((card) => card.id));
+        const candidates = marketplaceCandidates(targets);
+        const tooBroad = new Set();
+        const listingsByCard = new Map();
+        const verified = new Set();
+        let requests = 0;
+        let failures = 0;
+        let searches = 0;
+
+        const listingCount = () => [...listingsByCard.values()].reduce((sum, map) => sum + map.size, 0);
+        const progress = () => {
           marketState = {
             ...(marketState.familyId === family.id ? marketState : createEmptyMarketState(family.id)),
             familyId: family.id,
-            batchLoading: false,
-            batchProgress: '',
-            batchError: 'Impossible de trouver des mots-clés utiles pour cette famille.'
+            batchLoading: true,
+            batchProgress: `Recherche ${searches} • ${missingCards.length - remainingIds.size} / ${missingCards.length} vérifiées • ${listingCount()} annonce${listingCount() > 1 ? 's' : ''}`,
+            batchError: ''
           };
-          renderPageContent();
-          return;
-        }
-
-        const missingIds = new Set(missingCards.map((card) => card.id).filter(Boolean));
-        const listingsByCard = new Map();
-        const searchedCardIds = new Set();
-        const failedKeywords = [];
-
-        // Conserve les résultats d'une éventuelle recherche exacte déjà faite.
-        for (const card of missingCards) {
-          const previous = marketCardState(card.id);
-          if (!Array.isArray(previous.listings) || !previous.listings.length) continue;
-
-          const map = new Map();
-          for (const auction of previous.listings) {
-            if (auction?.id) map.set(auction.id, auction);
-          }
-          if (map.size) listingsByCard.set(card.id, map);
-        }
-
-        marketState = {
-          ...(marketState.familyId === family.id ? marketState : createEmptyMarketState(family.id)),
-          familyId: family.id,
-          batchLoading: true,
-          batchProgress: `Recherche 0/${keywords.length}…`,
-          batchError: ''
+          if (marketFamilyId === family.id) renderPageContent();
         };
-        renderPageContent();
+        progress();
 
-        for (let index = 0; index < keywords.length; index += 1) {
-          const keyword = keywords[index];
+        while (remainingIds.size && requests < MARKET_RUN_REQUESTS && failures < MARKET_RUN_FAILURES) {
+          const choice = pickMarketplaceKeyword(candidates, remainingIds, tooBroad);
+          if (!choice) break;
+          searches += 1;
 
           try {
-            const listings = await searchMarketplaceQueryWithRetry(
-              marketplaceQueryForCoverageKeyword(keyword),
+            // Une page de plus doit pouvoir vérifier au moins deux cartes : un mot qui n'en couvre
+            // que deux ou trois n'a droit qu'à une page avant d'être jugé trop large.
+            const pages = Math.max(1, Math.min(MARKET_KEYWORD_PAGES, Math.floor(choice.gain / 2)));
+            const result = await readMarketplaceQuery(
+              choice.keyword,
               missingIds,
-              (retryAttempt, retryMax, retryDelayMs) => {
-                marketState = {
-                  ...marketState,
-                  batchLoading: true,
-                  batchProgress: `Recherche ${index + 1}/${keywords.length} • nouvel essai ${retryAttempt}/${retryMax} dans ${Math.round(retryDelayMs / 1000)} s…`,
-                  batchError: ''
-                };
-
-                if (marketFamilyId === family.id) renderPageContent();
-              }
+              Math.min(pages, MARKET_RUN_REQUESTS - requests)
             );
+            requests += result.requests;
 
-            for (const auction of listings) {
-              const cardId = auction?.card_id || auction?.card?.id;
-              if (!cardId) continue;
-
+            for (const auction of result.listings) {
+              const cardId = auction.card_id || auction.card?.id;
               const current = listingsByCard.get(cardId) || new Map();
               current.set(auction.id, auction);
               listingsByCard.set(cardId, current);
+              if (remainingIds.delete(cardId)) verified.add(cardId);
             }
 
-            // Comme pour « Charger mes cartes », seules les cartes réellement
-            // couvertes par une recherche réussie sont considérées comme vérifiées.
-            for (const cardId of plan.coverageByKeyword.get(keyword) || []) {
-              searchedCardIds.add(cardId);
+            // Toutes les pages lues : une carte couverte mais absente n'est vraiment pas en vente.
+            // Sinon le mot est trop large : il ne prouve rien pour les autres cartes.
+            if (result.complete) {
+              for (const id of choice.ids) {
+                if (remainingIds.delete(id)) verified.add(id);
+              }
+            } else {
+              tooBroad.add(choice.keyword);
             }
           } catch (error) {
-            failedKeywords.push(keyword);
+            requests += 1;
+            failures += 1;
+            tooBroad.add(choice.keyword);
           }
 
-          const listingCount = [...listingsByCard.values()]
-            .reduce((sum, map) => sum + map.size, 0);
-
-          marketState = {
-            ...marketState,
-            batchLoading: true,
-            batchProgress: `Recherche ${index + 1}/${keywords.length} • ${listingCount} annonce${listingCount > 1 ? 's' : ''}`,
-            batchError: ''
-          };
-
-          if (marketFamilyId === family.id) renderPageContent();
+          progress();
+          if (remainingIds.size && requests < MARKET_RUN_REQUESTS) await wait(PAGE_GAP_MS);
         }
 
         const now = Date.now();
         const nextCards = { ...(marketState.cards || {}) };
-
-        for (const card of missingCards) {
-          if (!searchedCardIds.has(card.id)) continue;
-
-          const found = listingsByCard.get(card.id);
-          nextCards[card.id] = {
-            loading: false,
-            error: '',
-            listings: found ? [...found.values()] : [],
-            searchedAt: now
-          };
+        for (const id of verified) {
+          const found = listingsByCard.get(id);
+          nextCards[id] = { loading: false, error: '', listings: found ? [...found.values()] : [], searchedAt: now };
         }
 
+        const left = remainingIds.size;
         marketState = {
           familyId: family.id,
           cards: nextCards,
           batchLoading: false,
           batchProgress: '',
-          batchError: failedKeywords.length
-            ? `${failedKeywords.length} recherche${failedKeywords.length > 1 ? 's' : ''} n’ont pas pu être terminées.`
+          batchError: failures >= MARKET_RUN_FAILURES
+            ? 'Le site ne répond plus aux recherches : réessaie dans quelques minutes.'
+            : '',
+          batchNote: left
+            ? `${left} carte${left > 1 ? 's' : ''} restent à vérifier : clique « Continuer la recherche », ou cherche-les une par une.`
             : ''
         };
 
@@ -1306,7 +1396,7 @@
           image.loading = 'lazy';
           thumb.append(image);
         } else {
-          thumb.textContent = '✦';
+          thumb.textContent = family.builtin ? '♡' : '✦';
         }
 
         const body = document.createElement('span');
@@ -1318,7 +1408,14 @@
         const numbers = document.createElement('span');
         numbers.className = 'wm-family-card-numbers';
 
-        if (!stats.total) {
+        if (family.builtin) {
+          button.classList.add('is-builtin');
+          const withFriends = family.cards.filter((card) => card.friends?.length && card.owned === false).length;
+          numbers.textContent = stats.total
+            ? `${stats.total} souhaitée${stats.total > 1 ? 's' : ''}` +
+              (withFriends ? ` • ${withFriends} chez des amis` : '')
+            : 'Remplie depuis ta liste de souhaits du site';
+        } else if (!stats.total) {
           numbers.textContent = 'Famille vide';
         } else if (!family.ownershipUpdatedAt) {
           numbers.textContent = `${stats.total} carte${stats.total > 1 ? 's' : ''} • collection non chargée`;
@@ -1381,7 +1478,8 @@
         intro.className = 'wm-family-intro';
 
         const introMain = document.createElement('p');
-        introMain.textContent = 'Crée tes propres familles, choisis les cartes qui en font partie et charge ta collection pour voir celles que tu possèdes.';
+        introMain.textContent = 'Crée tes propres familles, choisis les cartes qui en font partie et charge ta collection pour voir celles que tu possèdes. ' +
+          'La famille « Liste de souhaits » se remplit toute seule depuis ta liste de souhaits du site, et montre quels amis ont les cartes qui te manquent.';
 
         const marketHighlight = document.createElement('strong');
         marketHighlight.className = 'wm-family-market-highlight';
@@ -1409,6 +1507,7 @@
         grid.className = 'wm-family-grid';
 
         const families = readFamilies();
+        grid.append(createFamilyCard(readWishlistFamily()));
 
         if (!families.length) {
           const empty = document.createElement('div');
@@ -1448,8 +1547,74 @@
         if (currentFilter === 'owned') cards = cards.filter((card) => card.owned === true);
         if (currentFilter === 'missing') cards = cards.filter((card) => card.owned === false);
         if (currentFilter === 'unchecked') cards = cards.filter((card) => card.owned == null);
+        if (currentFilter === 'friends') cards = cards.filter((card) => card.owned === false && card.friends?.length);
 
-        return cards.sort((a, b) => a.title.localeCompare(b.title, 'fr'));
+        const byTitle = (a, b) => a.title.localeCompare(b.title, 'fr');
+        if (currentSort === 'title') return cards.sort(byTitle);
+        // Sans prix connu : en dernier, quel que soit le sens.
+        const direction = currentSort === 'price-asc' ? 1 : -1;
+        return cards
+          .map((card) => ({ card, price: priceOf(card) }))
+          .sort((a, b) => (
+            (a.price == null) - (b.price == null) ||
+            (a.price == null ? 0 : direction * (a.price - b.price)) ||
+            byTitle(a.card, b.card)
+          ))
+          .map(({ card }) => card);
+      }
+
+      // Prix moyen connu de la carte, dans sa rareté ; rien n'est demandé au site ici.
+      function priceOf(card) {
+        const entry = runtime.core.cacheMemory.get(card.id);
+        const average = entry ? runtime.priceUi.chooseAverage(entry, null, card.rarity || null) : null;
+        return Number.isFinite(average) ? average : null;
+      }
+
+      function familyValue(family) {
+        runtime.priceUi.hydrateCacheForCards(family.cards);
+        const value = { owned: 0, missing: 0, missingPriced: 0, unpriced: 0, noSales: 0 };
+        for (const card of family.cards) {
+          const price = priceOf(card);
+          if (price == null) {
+            // Prix déjà demandé mais sans vente dans cette rareté : un clic n'y changerait rien.
+            if (runtime.core.cacheMemory.get(card.id)?.ok) value.noSales += 1;
+            else value.unpriced += 1;
+          } else if (card.owned === true) {
+            value.owned += price * Math.max(1, Number(card.ownedCount) || 1);
+          } else if (card.owned === false) {
+            value.missing += price;
+            value.missingPriced += 1;
+          }
+        }
+        return value;
+      }
+
+      function valueLine(family) {
+        const value = familyValue(family);
+        const amount = (number) => `${runtime.priceUi.formatAverage(Math.round(number))} W`;
+        const missingCount = family.cards.filter((card) => card.owned === false).length;
+        const parts = [];
+        if (family.cards.some((card) => card.owned === true)) parts.push(`Valeur de tes cartes ≈ ${amount(value.owned)}`);
+        if (missingCount) {
+          const partial = value.missingPriced < missingCount ? ` (${value.missingPriced} sur ${missingCount} au prix connu)` : '';
+          parts.push(`${family.builtin ? 'Tes souhaits manquants coûteraient' : 'Pour compléter'} ≈ ${amount(value.missing)}${partial}`);
+        }
+        if (value.unpriced) parts.push(`${value.unpriced} carte${value.unpriced > 1 ? 's' : ''} sans prix chargé : clique « Voir le prix » sur une carte`);
+        if (value.noSales) parts.push(`${value.noSales} sans vente connue dans leur rareté`);
+        return parts.join(' • ');
+      }
+
+      // Un prix chargé d'un clic met à jour sa carte et les totaux de la famille affichée.
+      function onPriceUpdated(id) {
+        if (!activeFamilyId || !isThemePage()) return;
+        const page = document.getElementById(PAGE_ID);
+        if (!page) return;
+        for (const element of page.querySelectorAll(`[data-wm-card-id="${CSS.escape(id)}"]`)) {
+          runtime.priceUi.renderCollectionCard(id, element);
+        }
+        const line = page.querySelector('[data-role="value"]');
+        const family = getFamily(activeFamilyId);
+        if (line && family) line.textContent = valueLine(family);
       }
 
       function createRealCard(family, card, editing) {
@@ -1459,6 +1624,8 @@
         });
 
         if (!element) return null;
+        // Badge de prix de la collection : prix moyen, ou « Voir le prix » pour le charger d'un clic.
+        runtime.priceUi.renderCollectionCard(card.id, element);
 
         const slot = document.createElement('div');
         slot.className = 'wm-family-card-slot relative isolate group';
@@ -1466,6 +1633,15 @@
         if (editing && family.coverCardId === card.id) slot.classList.add('is-cover-card');
 
         slot.append(element);
+
+        const friends = card.owned === false ? friendsLabel(card) : '';
+        if (friends) {
+          const note = document.createElement('div');
+          note.className = 'wm-family-friends';
+          note.textContent = `Chez ${friends}`;
+          note.title = 'Amis qui possèdent cette carte : de quoi leur proposer un échange';
+          slot.append(note);
+        }
 
         if (editing) {
           const controls = document.createElement('div');
@@ -1596,15 +1772,25 @@
         title.textContent = 'Marché des cartes manquantes';
 
         const subtitle = document.createElement('p');
-        subtitle.textContent = 'Cherche une carte par son nom exact, ou lance une recherche intelligente sur toutes les manquantes avec les mêmes mots-clés de couverture que « Charger mes cartes ».';
+        subtitle.textContent = 'Cherche une carte par son nom, ou toutes les manquantes d’un coup : l’extension choisit les mots-clés ' +
+          'qui en couvrent le plus, lit tous leurs résultats et ne déclare « aucune annonce » que si la recherche est complète. ' +
+          'Au plus 40 requêtes par clic ; « Continuer » reprend les cartes restantes.';
         copy.append(title, subtitle);
+
+        const missingForButton = (family.cards || []).filter((card) => card.owned === false);
+        const checkedForButton = missingForButton.filter((card) => marketCardState(card.id).searchedAt).length;
+        const resume = checkedForButton > 0 && checkedForButton < missingForButton.length;
 
         const searchAll = document.createElement('button');
         searchAll.type = 'button';
         searchAll.className = 'wm-family-primary wm-family-market-all';
         searchAll.textContent = marketState.batchLoading
           ? 'Recherche en cours…'
-          : 'Rechercher toutes les manquantes';
+          : resume
+            ? `Continuer la recherche (${missingForButton.length - checkedForButton})`
+            : checkedForButton
+              ? 'Tout rechercher à nouveau'
+              : 'Rechercher toutes les manquantes';
         searchAll.disabled = Boolean(marketState.batchLoading);
         searchAll.addEventListener('click', () => searchAllMissingMarketplace(family));
 
@@ -1636,7 +1822,8 @@
           summary.textContent = `Recherche globale interrompue : ${marketState.batchError}`;
         } else {
           summary.textContent = searchedCount
-            ? `${searchedCount} / ${missingCards.length} recherchée${searchedCount > 1 ? 's' : ''} • ${availableCount} avec annonce${availableCount > 1 ? 's' : ''}`
+            ? `${searchedCount} / ${missingCards.length} vérifiée${searchedCount > 1 ? 's' : ''} • ${availableCount} en vente` +
+              (marketState.batchNote ? ` • ${marketState.batchNote}` : '')
             : `${missingCards.length} carte${missingCards.length > 1 ? 's' : ''} manquante${missingCards.length > 1 ? 's' : ''} • aucune requête lancée pour le moment`;
         }
 
@@ -1799,6 +1986,33 @@
         wrap.classList.toggle('is-editing', editing);
         wrap.classList.toggle('is-market-mode', marketMode);
 
+        function createMarketToggle() {
+          const market = document.createElement('button');
+          market.type = 'button';
+          market.className = marketMode
+            ? 'wm-family-primary wm-family-market-toggle'
+            : 'wm-family-secondary wm-family-market-toggle';
+          setMarketplaceButtonContent(
+            market,
+            marketMode
+              ? 'Retour aux cartes'
+              : `Marché des manquantes (${stats.missing})`
+          );
+          market.title = marketMode
+            ? 'Quitter le mode Marché'
+            : 'Chercher les cartes manquantes actuellement en vente';
+
+          market.addEventListener('click', () => {
+            if (marketMode) {
+              marketFamilyId = null;
+              renderPageContent();
+            } else {
+              openMissingMarketplace(family);
+            }
+          });
+          return market;
+        }
+
         if (editing) {
           const manage = document.createElement('button');
           manage.type = 'button';
@@ -1828,6 +2042,24 @@
           });
 
           actions.append(manage, done, remove);
+        } else if (family.builtin) {
+          // Tenue par le site : ni modification à la main ni chargement à part, la page donne déjà ce que tu possèdes.
+          const refresh = document.createElement('button');
+          refresh.type = 'button';
+          refresh.className = 'wm-family-primary';
+          refresh.textContent = 'Actualiser';
+          refresh.title = 'Relit toute ta liste de souhaits sur le site (une page toutes les 1,5 s) et retire les cartes que tu en as enlevées';
+          refresh.addEventListener('click', refreshWishlist);
+
+          const exportButton = document.createElement('button');
+          exportButton.type = 'button';
+          exportButton.className = 'wm-family-secondary';
+          exportButton.textContent = 'Exporter';
+          exportButton.disabled = family.cards.length === 0;
+          exportButton.addEventListener('click', () => openExportModal(family.id));
+
+          const market = family.ownershipUpdatedAt && stats.missing > 0 ? createMarketToggle() : null;
+          actions.append(...[refresh, market, exportButton].filter(Boolean));
         } else {
           const neverLoaded = !family.ownershipUpdatedAt && family.cards.length > 0;
 
@@ -1861,31 +2093,7 @@
           });
 
           if (family.ownershipUpdatedAt && stats.missing > 0) {
-            const market = document.createElement('button');
-            market.type = 'button';
-            market.className = marketMode
-              ? 'wm-family-primary wm-family-market-toggle'
-              : 'wm-family-secondary wm-family-market-toggle';
-            setMarketplaceButtonContent(
-              market,
-              marketMode
-                ? 'Retour aux cartes'
-                : `Marché des manquantes (${stats.missing})`
-            );
-            market.title = marketMode
-              ? 'Quitter le mode Marché'
-              : 'Chercher les cartes manquantes actuellement en vente';
-
-            market.addEventListener('click', () => {
-              if (marketMode) {
-                marketFamilyId = null;
-                renderPageContent();
-              } else {
-                openMissingMarketplace(family);
-              }
-            });
-
-            actions.append(complete, market, exportButton, edit);
+            actions.append(complete, createMarketToggle(), exportButton, edit);
           } else {
             actions.append(complete, exportButton, edit);
           }
@@ -1906,12 +2114,28 @@
         title.textContent = family.name;
 
         const info = document.createElement('p');
-        const ownershipCopy = family.ownershipUpdatedAt
-          ? `Collection chargée le ${formatDate(family.ownershipUpdatedAt)}`
-          : 'Collection non chargée';
-        info.textContent = `${stats.total.toLocaleString('fr-FR')} carte${stats.total > 1 ? 's' : ''} • ${ownershipCopy}`;
+        if (family.builtin) {
+          const parts = [`${stats.total.toLocaleString('fr-FR')} carte${stats.total > 1 ? 's' : ''} souhaitée${stats.total > 1 ? 's' : ''}`];
+          parts.push(family.refreshedAt ? `relue en entier le ${formatDate(family.refreshedAt)}` : 'jamais relue en entier');
+          if (family.total != null && family.total !== stats.total) {
+            parts.push(`${family.total.toLocaleString('fr-FR')} sur le site : clique « Actualiser »`);
+          }
+          parts.push('mise à jour quand tu parcours ta liste de souhaits dans « Toutes les cartes »');
+          info.textContent = parts.join(' • ');
+        } else {
+          const ownershipCopy = family.ownershipUpdatedAt
+            ? `Collection chargée le ${formatDate(family.ownershipUpdatedAt)}`
+            : 'Collection non chargée';
+          info.textContent = `${stats.total.toLocaleString('fr-FR')} carte${stats.total > 1 ? 's' : ''} • ${ownershipCopy}`;
+        }
 
-        copy.append(title, info);
+        const value = document.createElement('p');
+        value.className = 'wm-family-value';
+        value.dataset.role = 'value';
+        value.textContent = valueLine(family);
+        value.title = 'Prix moyens déjà chargés, dans la rareté de chaque carte : aucune requête n’est faite pour ce calcul';
+
+        copy.append(title, info, value);
 
         const progressCopy = document.createElement('strong');
         progressCopy.textContent = `${stats.percent} %`;
@@ -1924,6 +2148,8 @@
         progressFill.style.width = `${stats.percent}%`;
         progress.append(progressFill);
 
+        const withFriends = family.cards.filter((card) => card.owned === false && card.friends?.length).length;
+        if (currentFilter === 'friends' && !withFriends) currentFilter = 'all';
         const filters = document.createElement('div');
         filters.className = 'wm-family-filters';
         filters.innerHTML = `
@@ -1931,6 +2157,7 @@
           <button type="button" data-filter="owned">Possédées <strong>${stats.owned.toLocaleString('fr-FR')}</strong></button>
           <button type="button" data-filter="missing">Manquantes <strong>${stats.missing.toLocaleString('fr-FR')}</strong></button>
           ${stats.unchecked ? `<button type="button" data-filter="unchecked">À vérifier <strong>${stats.unchecked.toLocaleString('fr-FR')}</strong></button>` : ''}
+          ${withFriends ? `<button type="button" data-filter="friends" title="Cartes manquantes qu’un ami possède">Chez un ami <strong>${withFriends.toLocaleString('fr-FR')}</strong></button>` : ''}
         `;
 
         filters.querySelectorAll('[data-filter]').forEach((button) => {
@@ -1949,6 +2176,23 @@
         toolbar.className = 'wm-family-toolbar';
         toolbar.innerHTML = '<span data-role="count"></span>';
 
+        const sort = document.createElement('select');
+        sort.className = 'wm-family-sort';
+        sort.setAttribute('aria-label', 'Trier les cartes');
+        for (const [key, label] of [['title', 'Par titre'], ['price-desc', 'Prix décroissant'], ['price-asc', 'Prix croissant']]) {
+          const option = document.createElement('option');
+          option.value = key;
+          option.textContent = label;
+          sort.append(option);
+        }
+        sort.value = currentSort;
+        sort.addEventListener('change', () => {
+          currentSort = sort.value;
+          visibleCount = CARD_BATCH;
+          renderDetailGrid(family, wrap);
+        });
+        toolbar.append(sort);
+
         const grid = document.createElement('div');
         grid.className = 'wm-family-results';
         grid.dataset.role = 'cards';
@@ -1956,9 +2200,11 @@
         const empty = document.createElement('div');
         empty.className = 'wm-family-detail-empty';
         empty.hidden = family.cards.length > 0;
-        empty.innerHTML = editing
-          ? '<strong>Cette famille est vide.</strong><span>Utilise « Ajouter des cartes » pour commencer.</span>'
-          : '<strong>Cette famille est vide.</strong><span>Passe en mode édition pour ajouter des cartes.</span>';
+        empty.innerHTML = family.builtin
+          ? '<strong>Ta liste de souhaits n’est pas encore chargée.</strong><span>Clique « Actualiser », ou active le filtre « Liste de souhaits » dans « Toutes les cartes ».</span>'
+          : editing
+            ? '<strong>Cette famille est vide.</strong><span>Utilise « Ajouter des cartes » pour commencer.</span>'
+            : '<strong>Cette famille est vide.</strong><span>Passe en mode édition pour ajouter des cartes.</span>';
 
         const more = document.createElement('button');
         more.type = 'button';
@@ -2475,6 +2721,72 @@
         }
       }
 
+      // Au passage : chaque page de ta liste de souhaits affichée par le site met la famille à jour.
+      window.addEventListener('wm-average-wishlist-page', (event) => {
+        if (!runtime.settings.isEnabled('themeTracker') || !event.detail) return;
+        try {
+          const cards = mapWishlistPage(event.detail);
+          if (!cards.length && event.detail.total == null) return;
+          const saved = readWishlistFamily();
+          writeWishlistFamily(mergeWishlist(saved, cards, { total: event.detail.total }));
+          // Seulement l'accueil : redessiner une famille ouverte ferait perdre la position de lecture.
+          if (isThemePage() && !activeFamilyId) renderPageContent();
+        } catch (error) {
+          runtime.core.reportError('liste de souhaits', error);
+        }
+      });
+
+      // Relecture complète, sur un clic : une page toutes les 1,5 s, comme une personne qui fait défiler sa liste.
+      let wishlistRefreshing = false;
+      async function refreshWishlist() {
+        if (wishlistRefreshing) return;
+        wishlistRefreshing = true;
+        const progress = openProgressModal('Actualiser la liste de souhaits');
+
+        try {
+          const cards = [];
+          let total = null;
+          for (let page = 0; page < WISHLIST_MAX_PAGES; page += 1) {
+            const pages = total ? Math.ceil(total / WISHLIST_PAGE_SIZE) : null;
+            progress.update({
+              title: 'Lecture de ta liste de souhaits',
+              detail: pages ? `Page ${page + 1} sur ${pages}` : `Page ${page + 1}`,
+              percent: pages ? (page / pages) * 100 : 5
+            });
+            const json = await fetchJson(`/api/cards?page=${page}&sort=rarity&wishlist=1`);
+            if (Number.isFinite(Number(json?.total))) total = Number(json.total);
+            const pageCards = mapWishlistPage(json);
+            cards.push(...pageCards);
+            if (pageCards.length < WISHLIST_PAGE_SIZE || (total != null && cards.length >= total)) break;
+            await wait(PAGE_GAP_MS);
+          }
+
+          const updated = mergeWishlist(readWishlistFamily(), cards, { total, replace: true });
+          writeWishlistFamily(updated);
+          marketFamilyId = null;
+          marketState = createEmptyMarketState(WISHLIST_ID);
+          progress.update({
+            title: 'Terminé',
+            detail: `${updated.cards.length.toLocaleString('fr-FR')} carte${updated.cards.length > 1 ? 's' : ''} dans ta liste de souhaits`,
+            percent: 100
+          });
+          await wait(350);
+          progress.close();
+          renderPageContent();
+        } catch (error) {
+          progress.fail(String(error?.message || error));
+        } finally {
+          wishlistRefreshing = false;
+        }
+      }
+
+      function friendsLabel(card) {
+        const friends = Array.isArray(card?.friends) ? card.friends : [];
+        return friends
+          .map((friend) => `${friend.username}${friend.rarities?.length ? ` (${friend.rarities.join('/')})` : ''}`)
+          .join(', ');
+      }
+
       function buildPage() {
         const page = document.createElement('section');
         page.id = PAGE_ID;
@@ -2795,7 +3107,11 @@
 
       return {
         render,
-        isThemePage
+        isThemePage,
+        onPriceUpdated,
+        familyValue,
+        searchAllMissingMarketplace,
+        marketCardState
       };
     }
   };

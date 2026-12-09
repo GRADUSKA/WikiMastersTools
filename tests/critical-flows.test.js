@@ -1222,6 +1222,134 @@ test('une page de collection du site met à jour les étiquettes et le favori m�
   assert.equal(core.readCollection().fetchedAt, 123);
 });
 
+test('les pages de la liste de souhaits du site sont relayées, avec le total seulement sans filtre', () => {
+  const h = harness(['bridge/core.js']);
+  h.window.fetch = async () => response({});
+  const core = h.window.__wmBridgeFeatures.bridgeCore.create();
+  const events = [];
+  h.window.addEventListener('wm-average-wishlist-page', e => events.push(e.detail));
+
+  assert.equal(core.isWishlistCardsApi('/api/cards?page=0&sort=rarity&wishlist=1'), true);
+  assert.equal(core.isWishlistCardsApi('/api/cards?page=0&sort=rarity'), false);
+  assert.equal(core.isWishlistCardsApi('https://ailleurs.example/api/cards?wishlist=1'), false);
+
+  const json = {cards:[{id:'a', wikipedia_title:'A'}], total:273, ownedCardIds:['a'], friendOwners:{a:[{username:'MrJaune', rarities:['UR']}]}};
+  core.emitWishlistPage('/api/cards?page=0&sort=rarity&wishlist=1', json);
+  core.emitWishlistPage('/api/cards?page=0&sort=rarity&wishlist=1&q=chat', json);
+  core.emitWishlistPage('/api/cards?page=0&sort=rarity&wishlist=1', {error:'x'});
+  assert.equal(events.length, 2);
+  assert.equal(`${events[0].total}:${events[1].total}`, '273:null');
+  assert.equal(events[0].friendOwners.a[0].username, 'MrJaune');
+});
+
+test('la famille Liste de souhaits se complète au passage et se remplace sur « Actualiser »', () => {
+  const {mapWishlistPage, mergeWishlist} = harness(['features/theme-tracker.js']).window.__wmAverageFeatures.themeTracker;
+  const raw = (id, title) => ({id, wikipedia_title:title, rarity:'UR', image_url:`https://x.test/${id}.png`, atk:'12', def:null});
+  const page = mapWishlistPage({
+    cards:[raw('b','Bravo'), raw('a','Alpha'), {id:'x'}],
+    ownedCardIds:['a'],
+    friendOwners:{b:[{username:'MrJaune', rarities:['UR','SR']}, {username:''}, {rarities:['C']}]}
+  }, 1000);
+  assert.equal(page.length, 2);
+  const [bravo, alpha] = page;
+  assert.equal(`${alpha.owned}:${alpha.ownedCount}:${bravo.owned}`, 'true:1:false');
+  assert.equal(`${bravo.atk}:${bravo.def}:${bravo.imageUrl}`, '12:null:https://x.test/b.png');
+  assert.equal(bravo.friends.map(f => `${f.username}:${f.rarities.join('/')}`).join(), 'MrJaune:UR/SR');
+
+  let saved = mergeWishlist(undefined, page, {total:3, now:2000});
+  assert.equal(saved.cards.map(c => c.title).join(), 'Alpha,Bravo');
+  assert.equal(`${saved.total}:${saved.refreshedAt}:${saved.ownershipUpdatedAt}`, '3:0:2000');
+
+  // Page filtrée vue au passage : une carte de plus, le total connu ne bouge pas.
+  saved = mergeWishlist(saved, mapWishlistPage({cards:[raw('c','Charlie')]}), {total:null, now:3000});
+  assert.equal(saved.cards.map(c => c.title).join(), 'Alpha,Bravo,Charlie');
+  assert.equal(saved.total, 3);
+
+  // « Actualiser » : Bravo a été retiré de la liste de souhaits sur le site.
+  saved = mergeWishlist(saved, mapWishlistPage({cards:[raw('a','Alpha'), raw('c','Charlie')]}), {total:2, replace:true, now:4000});
+  assert.equal(saved.cards.map(c => c.title).join(), 'Alpha,Charlie');
+  assert.equal(`${saved.total}:${saved.refreshedAt}`, '2:4000');
+});
+
+test('la valeur d’une famille compte les exemplaires possédés et le coût des manquantes au prix connu', () => {
+  const h = harness(['features/theme-tracker.js']);
+  const cacheMemory = new Map([
+    ['a', {ok:true, averages:{R:100}}],
+    ['b', {ok:true, averages:{UR:40, R:999}}],
+    ['c', {ok:false, averages:{}}]
+  ]);
+  const tracker = h.window.__wmAverageFeatures.themeTracker.create({
+    core:{readLocalValue() {}, writeLocalValue() { return true; }, registerCards() {}, cacheMemory, reportError() {}},
+    settings:{isEnabled:() => false},
+    priceUi:{
+      hydrateCacheForCards() {},
+      chooseAverage:(entry, el, rarity) => (entry.ok && Number.isFinite(entry.averages[rarity]) ? entry.averages[rarity] : null),
+      formatAverage:String
+    }
+  });
+  const value = tracker.familyValue({cards:[
+    {id:'a', rarity:'R', owned:true, ownedCount:3},
+    {id:'b', rarity:'UR', owned:false},
+    {id:'c', rarity:'C', owned:false},
+    {id:'d', rarity:'C', owned:true}
+  ]});
+  assert.equal(`${value.owned}:${value.missing}:${value.missingPriced}:${value.unpriced}:${value.noSales}`, '300:40:1:2:0');
+  // Prix chargé, mais aucune vente dans la rareté de la carte : ni à charger, ni à compter.
+  cacheMemory.set('d', {ok:true, averages:{R:5}});
+  const again = tracker.familyValue({cards:[{id:'d', rarity:'C', owned:true}]});
+  assert.equal(`${again.unpriced}:${again.noSales}:${again.owned}`, '0:1:0');
+});
+
+test('la recherche de toutes les manquantes ne déclare « aucune annonce » qu’après une recherche complète', async () => {
+  // Marché factice qui suit les règles observées sur le site : sous-chaîne sans accents du titre
+  // puis de la catégorie, 50 annonces par page, hasMore.
+  const fold = s => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const listing = (id, cardId, title, category) => ({id, card_id:cardId, status:'active', card:{wikipedia_title:title}, doc:fold(`${title} ${category}`)});
+  const listings = [];
+  for (let i = 0; i < 300; i += 1) listings.push(listing(`x${i}`, `other${i}`, `Film ${i}`, 'film'));
+  listings.splice(10, 0, listing('l-fargo', 'f', 'Fargo', 'film américain'));
+  listings.splice(250, 0, listing('l-star', 's', 'Star Wars', 'saga de films'));
+  listings.push(listing('l-oxt', 'o', 'OXT', 'cryptomonnaie'));
+  const queries = [];
+  const fetch = async (url) => {
+    const parsed = new URL(url, 'https://www.wiki-masters.com');
+    const q = fold(parsed.searchParams.get('q')), page = Number(parsed.searchParams.get('page'));
+    queries.push(`${q}#${page}`);
+    const hits = listings.filter(l => l.doc.includes(q));
+    const auctions = hits.slice((page - 1) * 50, page * 50);
+    return { ok:true, json: async () => ({ auctions, hasMore: page * 50 < hits.length }) };
+  };
+  const h = harness(['features/theme-tracker.js'], { fetch, document:{ getElementById:() => null } });
+  const tracker = h.window.__wmAverageFeatures.themeTracker.create({
+    core:{readLocalValue() {}, writeLocalValue() { return true; }, registerCards() {}, cacheMemory:new Map(), reportError() {}},
+    settings:{isEnabled:() => true}, priceUi:{}
+  });
+  const family = {id:'fam', cards:[
+    {id:'s', title:'Star Wars', category:'saga de films', owned:false},
+    {id:'f', title:'Fargo', category:'film américain', owned:false},
+    {id:'o', title:'OXT', category:'cryptomonnaie', owned:false},
+    {id:'p', title:'Paris', category:'capitale de la France', owned:false},
+    {id:'mine', title:'Film possédé', category:'film', owned:true}
+  ]};
+
+  let done = false;
+  tracker.searchAllMissingMarketplace(family).then(() => { done = true; });
+  for (let i = 0; i < 40 && !done; i += 1) { await flush(); await h.advance(2000); }
+  assert.equal(done, true);
+
+  const state = id => tracker.marketCardState(id);
+  // « film » couvre Star Wars et Fargo mais donne plus d'une page : avec seulement deux cartes à vérifier,
+  // il n'a droit qu'à une page. Il ne prouve rien pour Star Wars, retrouvée ensuite par son titre
+  // au lieu d'être déclarée sans annonce.
+  assert.equal(queries.filter(q => q.startsWith('film#')).length, 1);
+  assert.equal(state('s').listings.map(l => l.id).join(), 'l-star');
+  assert.equal(state('f').listings.map(l => l.id).join(), 'l-fargo');
+  assert.equal(state('o').listings.map(l => l.id).join(), 'l-oxt');
+  assert.equal(state('p').listings.length, 0);
+  assert.ok(state('p').searchedAt > 0);
+  assert.equal(state('mine').searchedAt, 0);
+});
+
 test('une carte achetée au Marché et encore possédée entre dans la collection mémorisée', async () => {
   const bridge = harness(['bridge/core.js']);
   bridge.window.fetch = async () => response({});

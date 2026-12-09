@@ -229,6 +229,35 @@
         }
       }
 
+      // Une page de ta liste de souhaits, affichée par « Toutes les cartes » (filtre « Liste de souhaits »).
+      function isWishlistCardsApi(url) {
+        try {
+          const parsed = new URL(url, location.origin);
+          return parsed.origin === location.origin && parsed.pathname === '/api/cards' &&
+            parsed.searchParams.get('wishlist') === '1';
+        } catch (_) {
+          return false;
+        }
+      }
+
+      // Une page filtrée (recherche, rareté…) ne donne pas le total de la liste, seulement ses cartes.
+      function emitWishlistPage(url, json) {
+        if (!Array.isArray(json?.cards)) return;
+        let filtered = true;
+        try {
+          const params = [...new URL(url, location.origin).searchParams.keys()];
+          filtered = params.some((key) => !['page', 'sort', 'wishlist'].includes(key));
+        } catch (_) {}
+        window.dispatchEvent(new CustomEvent('wm-average-wishlist-page', {
+          detail: {
+            cards: json.cards,
+            ownedCardIds: Array.isArray(json.ownedCardIds) ? json.ownedCardIds : [],
+            friendOwners: json.friendOwners && typeof json.friendOwners === 'object' ? json.friendOwners : {},
+            total: filtered ? null : (Number.isFinite(Number(json.total)) ? Number(json.total) : null)
+          }
+        }));
+      }
+
       function isGlobalCardsApi(url) {
         try {
           const parsed = new URL(url, location.origin);
@@ -481,6 +510,7 @@
         originalFetch, MAX_COLLECTION_PAGES, MAX_BULK_PACKS, RARITY_ORDER,
         MARKETPLACE_MINE_CACHE_TTL, mapTags, mapEntry, extractCards, emitCollection,
         isMarketplaceDetailApi, isMarketplaceListApi, isMarketplaceFeedApi, emitOwnership, emitLedger, isPacksOpenApi, isTradesApi,
+        isWishlistCardsApi, emitWishlistPage,
         isGlobalCardsApi, getGlobalCollectionSummaryCardId, emitGlobalCollectionInspectedCard,
         mapPackCards, emitPackOpened, mapTrade, emitTrades, fetchTrades,
         emitMarketplaceDetail, emitMarketplaceList, fetchJsonRetry, sleep
