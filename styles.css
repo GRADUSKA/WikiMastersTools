@@ -288,10 +288,17 @@ a.wm-ledger-title:hover {
   padding: 12px 18px 18px;
 }
 
+/* Six totaux : deux lignes de trois, puis deux colonnes sur petit écran. */
 .wm-ledger-stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
+}
+
+@media (max-width: 620px) {
+  .wm-ledger-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .wm-ledger-stat {
@@ -344,7 +351,7 @@ a.wm-ledger-title:hover {
 
 .wm-ledger-row {
   display: grid;
-  grid-template-columns: 92px 48px 34px minmax(0, 1fr) auto;
+  grid-template-columns: 88px 44px 34px minmax(0, 1fr) auto 92px;
   align-items: center;
   gap: 8px;
   padding: 6px 4px;
@@ -377,14 +384,119 @@ a.wm-ledger-title:hover {
   font-weight: 500;
 }
 
-/* Petit écran : le type se lit à la couleur du montant, le titre garde la place. */
+/* Écart avec le prix moyen : pastille colorée, moyenne en dessous. */
+.wm-ledger-deal {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  color: #94a3b8;
+  font-size: 11px;
+  text-align: right;
+  cursor: default;
+}
+
+.wm-ledger-deal small {
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.wm-ledger-pill {
+  display: inline-block;
+  min-width: 46px;
+  padding: 2px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.12);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 750;
+  line-height: 1.35;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.wm-ledger-deal.is-good .wm-ledger-pill {
+  border-color: rgba(74, 222, 128, 0.4);
+  background: rgba(74, 222, 128, 0.14);
+  color: #4ade80;
+}
+
+.wm-ledger-deal.is-bad .wm-ledger-pill {
+  border-color: rgba(248, 113, 113, 0.42);
+  background: rgba(248, 113, 113, 0.14);
+  color: #f87171;
+}
+
+.wm-ledger-ask {
+  padding: 2px 8px;
+  border: 1px dashed rgba(191, 148, 255, 0.55);
+  border-radius: 999px;
+  background: transparent;
+  color: #d8b4fe;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wm-ledger-ask:hover {
+  background: rgba(191, 148, 255, 0.16);
+}
+
+/* Moyenne qui repose sur une seule vente (peut-être la tienne) : pastille en pointillés. */
+.wm-ledger-deal.is-thin .wm-ledger-pill {
+  border-style: dashed;
+  opacity: 0.75;
+}
+
+/* Petit écran : le type se lit à la couleur du montant, la date passe sous le titre
+   pour lui laisser la place, et les filtres se rangent deux par ligne. */
 @media (max-width: 520px) {
   .wm-ledger-row {
-    grid-template-columns: 70px 30px minmax(0, 1fr) auto;
+    grid-template-columns: 28px minmax(0, 1fr) auto 70px;
+    grid-template-areas:
+      "rarity title price deal"
+      "rarity date price deal";
+    column-gap: 8px;
+    row-gap: 1px;
+    font-size: 12px;
   }
+
+  .wm-ledger-row > .wm-pack-recap-rarity { grid-area: rarity; }
+  .wm-ledger-row > .wm-ledger-title { grid-area: title; }
+  .wm-ledger-row > .wm-ledger-date { grid-area: date; font-size: 10px; }
+  .wm-ledger-row > .wm-ledger-price { grid-area: price; }
+  .wm-ledger-row > .wm-ledger-deal { grid-area: deal; }
 
   .wm-ledger-kind {
     display: none;
+  }
+
+  .wm-ledger-pill {
+    min-width: 0;
+    padding: 1px 6px;
+  }
+
+  .wm-ledger-filters {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .wm-ledger-filters > * {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .wm-ledger-search {
+    grid-column: 1 / -1;
+  }
+
+  .wm-ledger-periods .wm-tool-button {
+    padding: 6px 9px;
+    font-size: 12px;
   }
 }
 

@@ -70,6 +70,7 @@ paquet réel n'est consommé par ces tests.
 
 *Heure de Paris*
 
+- **09/12/2026 — v4.49.0** — Bilan : chaque achat et chaque vente est comparé au prix moyen de la carte dans sa rareté. Une pastille verte (bonne affaire : acheté sous la moyenne ou vendu au-dessus), rouge (mauvaise) ou grise (à moins de 10 % du prix du marché) montre l'écart, avec la moyenne dessous ; « Voir le prix » charge une moyenne inconnue d'un clic. Nouvelle case « Vs prix moyen » (ce que tes achats ont fait économiser et tes ventes rapporter par rapport à la moyenne, nombre de bonnes et mauvaises affaires), écart moyen des achats et des ventes, filtres « Bonnes affaires » / « Mauvaises affaires », tri « Meilleures / Pires affaires », et deux colonnes de plus dans l'export CSV. Le prix moyen utilisé est celui d'aujourd'hui, pas celui du jour de la transaction ; une pastille en pointillés signale une moyenne qui ne repose que sur une seule vente (peut-être la tienne). Sur téléphone, la date passe sous le titre et les filtres se rangent deux par ligne.
 - **09/12/2026 — v4.48.0** — Familles : nouvelle famille intégrée « Liste de souhaits », en tête de la page, qui se remplit toute seule depuis ta liste de souhaits du site :
   - au passage : chaque page de ta liste de souhaits que tu parcours dans « Toutes les cartes » (filtre « Liste de souhaits ») met la famille à jour, sans requête de plus ;
   - « Actualiser » relit toute la liste (une page toutes les 1,5 s) et retire les cartes que tu en as enlevées ;

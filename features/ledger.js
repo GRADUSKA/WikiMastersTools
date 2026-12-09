@@ -10,9 +10,13 @@
   const RARITIES = ['L', 'UR', 'SR', 'R', 'PC', 'C'];
   const PERIODS = [['1', '24 h', DAY_MS], ['7', '7 jours', 7 * DAY_MS], ['30', '30 jours', 30 * DAY_MS],
     ['90', '90 jours', 90 * DAY_MS], ['all', 'Tout', Infinity]];
-  const KINDS = [['all', 'Achats et ventes'], ['buy', 'Achats'], ['sell', 'Ventes'], ['resale', 'Reventes']];
+  const KINDS = [['all', 'Achats et ventes'], ['buy', 'Achats'], ['sell', 'Ventes'], ['resale', 'Reventes'],
+    ['good', 'Bonnes affaires'], ['bad', 'Mauvaises affaires']];
   const SORTS = [['date-desc', 'Plus récentes'], ['date-asc', 'Plus anciennes'], ['price-desc', 'Prix décroissant'],
-    ['price-asc', 'Prix croissant'], ['margin-desc', 'Meilleure revente'], ['margin-asc', 'Pire revente']];
+    ['price-asc', 'Prix croissant'], ['deal-desc', 'Meilleures affaires'], ['deal-asc', 'Pires affaires'],
+    ['margin-desc', 'Meilleure revente'], ['margin-asc', 'Pire revente']];
+  // À moins de 10 % du prix moyen, c'est le prix du marché : ni bonne ni mauvaise affaire.
+  const DEAL_THRESHOLD = 0.1;
   const PAGE_SIZE = 100;
   // ponytail: historique du solde plafonné, une valeur par changement ; à résumer par jour s'il déborde.
   const MAX_BALANCES = 20000;
@@ -187,18 +191,59 @@
 
   const foldText = (text) => String(text ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 
-  function filterEntries(entries, { since = -Infinity, kind = 'all', rarity = '', query = '' } = {}, margins = new Map(), fold = foldText) {
+  // Écart avec le prix moyen de la carte dans la rareté de la transaction : acheté sous la moyenne
+  // ou vendu au-dessus, c'est une bonne affaire. « gain » est ce que la transaction a rapporté
+  // (ou coûté) par rapport à un échange au prix moyen.
+  function dealOf(entry, average) {
+    if (!(average > 0)) return null;
+    const gap = (entry.price - average) / average;
+    const gain = entry.kind === 'buy' ? average - entry.price : entry.price - average;
+    const verdict = Math.abs(gap) < DEAL_THRESHOLD ? 'fair' : gain > 0 ? 'good' : 'bad';
+    return { average, gap, gain, verdict };
+  }
+
+  function summarizeDeals(entries, deals) {
+    const summary = { compared: 0, gain: 0, good: 0, bad: 0, buyGap: null, sellGap: null };
+    const gaps = { buy: [], sell: [] };
+    for (const entry of entries) {
+      const deal = deals.get(entryKey(entry));
+      if (!deal) continue;
+      summary.compared += 1;
+      summary.gain += deal.gain;
+      if (deal.verdict === 'good') summary.good += 1;
+      if (deal.verdict === 'bad') summary.bad += 1;
+      gaps[entry.kind].push(deal.gap);
+    }
+    const mean = (list) => (list.length ? list.reduce((total, value) => total + value, 0) / list.length : null);
+    summary.buyGap = mean(gaps.buy);
+    summary.sellGap = mean(gaps.sell);
+    return summary;
+  }
+
+  function filterEntries(entries, { since = -Infinity, kind = 'all', rarity = '', query = '', deals = new Map() } = {},
+    margins = new Map(), fold = foldText) {
     const words = foldText(query).split(/\s+/).filter(Boolean);
+    const matchesKind = (entry) => {
+      if (kind === 'all') return true;
+      if (kind === 'resale') return margins.has(entryKey(entry));
+      if (kind === 'good' || kind === 'bad') return deals.get(entryKey(entry))?.verdict === kind;
+      return entry.kind === kind;
+    };
     return entries.filter((entry) => (
       Date.parse(entry.at) >= since &&
-      (kind === 'all' || (kind === 'resale' ? margins.has(entryKey(entry)) : entry.kind === kind)) &&
+      matchesKind(entry) &&
       (!rarity || (rarity === '?' ? !entry.rarity : entry.rarity === rarity)) &&
       (!words.length || words.every((word) => fold(entry.title).includes(word)))
     ));
   }
 
-  function sortEntries(entries, sort, margins) {
+  function sortEntries(entries, sort, margins, deals = new Map()) {
     const marginOf = (entry) => margins.get(entryKey(entry))?.margin;
+    // Gain relatif : -25 % à l'achat vaut +25 % à la vente.
+    const dealOfEntry = (entry) => {
+      const deal = deals.get(entryKey(entry));
+      return deal ? deal.gain / deal.average : undefined;
+    };
     const byDate = (a, b) => b.at.localeCompare(a.at) || entryKey(a).localeCompare(entryKey(b));
     const compare = {
       'date-desc': byDate,
@@ -207,7 +252,10 @@
       'price-asc': (a, b) => a.price - b.price || byDate(a, b),
       // Sans revente, en dernier quel que soit le sens.
       'margin-desc': (a, b) => (marginOf(b) ?? -Infinity) - (marginOf(a) ?? -Infinity) || byDate(a, b),
-      'margin-asc': (a, b) => (marginOf(a) ?? Infinity) - (marginOf(b) ?? Infinity) || byDate(a, b)
+      'margin-asc': (a, b) => (marginOf(a) ?? Infinity) - (marginOf(b) ?? Infinity) || byDate(a, b),
+      // Sans prix moyen connu, en dernier quel que soit le sens.
+      'deal-desc': (a, b) => (dealOfEntry(b) ?? -Infinity) - (dealOfEntry(a) ?? -Infinity) || byDate(a, b),
+      'deal-asc': (a, b) => (dealOfEntry(a) ?? Infinity) - (dealOfEntry(b) ?? Infinity) || byDate(a, b)
     }[sort] || byDate;
     return [...entries].sort(compare);
   }
@@ -278,9 +326,11 @@
     return /[";\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
   }
 
-  function toCsv(entries, margins) {
-    const lines = [['Date', 'Type', 'Rareté', 'Carte', 'Montant (W)', 'Plus-value (W)', 'Enchère'].join(';')];
+  function toCsv(entries, margins, deals = new Map()) {
+    const lines = [['Date', 'Type', 'Rareté', 'Carte', 'Montant (W)', 'Plus-value (W)',
+      'Prix moyen actuel (W)', 'Écart avec la moyenne (%)', 'Enchère'].join(';')];
     for (const entry of entries) {
+      const deal = deals.get(entryKey(entry));
       lines.push([
         entry.at,
         entry.kind === 'buy' ? 'Achat' : 'Vente',
@@ -288,6 +338,8 @@
         entry.title || '',
         entry.kind === 'buy' ? -entry.price : entry.price,
         margins.get(entryKey(entry))?.margin ?? '',
+        deal ? Math.round(deal.average) : '',
+        deal ? Math.round(deal.gap * 100) : '',
         entry.id
       ].map(csvCell).join(';'));
     }
@@ -296,7 +348,7 @@
 
   registry.ledger = {
     entryKey, normalizeEntry, mergeLedger, unionLedgers, addBalance, parseBalance, resaleMargins,
-    filterEntries, sortEntries, summarize, balanceChange, toCsv,
+    filterEntries, sortEntries, summarize, balanceChange, toCsv, dealOf, summarizeDeals,
 
     create(runtime) {
       const { isCollectionPage, readStored, updateStored, readLocalValue, writeLocalValue, reportError } = runtime.core;
@@ -308,6 +360,8 @@
       let observedBalanceButton = null;
       let refreshOpenLedger = null;
       let opening = null;
+      let ledgerCardIds = new Set();
+      let priceRefreshTimer = null;
 
       // Copie dans le stockage de l'extension : elle survit à l'effacement des données du site.
       function backupRequest(type, payload = {}) {
@@ -464,8 +518,54 @@
         };
       }
 
-      function downloadCsv(entries, margins) {
-        const url = URL.createObjectURL(new Blob([toCsv(entries, margins)], { type: 'text/csv;charset=utf-8' }));
+      const percent = (gap) => {
+        const value = Math.round(gap * 100);
+        return `${value > 0 ? '+' : value < 0 ? '−' : ''}${Math.abs(value)} %`;
+      };
+
+      function dealHint(entry, deal) {
+        const gap = Math.abs(Math.round(deal.gap * 100));
+        const average = amount(deal.average);
+        const base = {
+          'buy-good': `Acheté ${gap} % sous le prix moyen (${average}) : bonne affaire, ${amount(deal.gain)} économisés`,
+          'buy-bad': `Payé ${gap} % au-dessus du prix moyen (${average}) : ${amount(-deal.gain)} de trop`,
+          'sell-good': `Vendu ${gap} % au-dessus du prix moyen (${average}) : bien vendu, ${amount(deal.gain)} de plus`,
+          'sell-bad': `Vendu ${gap} % sous le prix moyen (${average}) : ${amount(-deal.gain)} de moins`
+        }[`${entry.kind}-${deal.verdict}`] || `Proche du prix moyen (${average})`;
+        const thin = deal.thin ? ' Attention : cette moyenne repose sur une seule vente en 30 jours, peut-être la tienne.' : '';
+        return `${base}. Prix moyen actuel des ventes de cette carte dans sa rareté, pas celui du jour de la transaction.${thin}`;
+      }
+
+      // Pastille verte (bonne affaire), rouge (mauvaise) ou grise (prix du marché), avec la moyenne dessous.
+      function dealCell(entry, deal) {
+        const cell = el('span', 'wm-ledger-deal');
+        if (deal) {
+          cell.classList.add(`is-${deal.verdict}`);
+          if (deal.thin) cell.classList.add('is-thin');
+          cell.title = dealHint(entry, deal);
+          cell.append(el('b', 'wm-ledger-pill', percent(deal.gap)), el('small', null, `moy. ${amount(deal.average)}`));
+          return cell;
+        }
+        if (!entry.cardId) return cell;
+        if (runtime.priceLoader?.isPending(entry.cardId)) {
+          cell.append(el('small', null, 'Prix…'));
+        } else if (runtime.core.cacheMemory.get(entry.cardId)?.ok) {
+          cell.append(el('small', null, 'pas de moyenne'));
+          cell.title = 'Aucune vente connue de cette carte dans cette rareté';
+        } else if (runtime.priceLoader?.isBlocked()) {
+          cell.append(el('small', null, 'prix en pause'));
+        } else {
+          const ask = el('button', 'wm-ledger-ask', 'Voir le prix');
+          ask.type = 'button';
+          ask.dataset.wmAskId = entry.cardId;
+          ask.title = 'Charger le prix moyen de cette carte (une requête)';
+          cell.append(ask);
+        }
+        return cell;
+      }
+
+      function downloadCsv(entries, margins, deals) {
+        const url = URL.createObjectURL(new Blob([toCsv(entries, margins, deals)], { type: 'text/csv;charset=utf-8' }));
         const link = el('a');
         link.href = url;
         link.download = `bilan-wikibidous-${new Date().toISOString().slice(0, 10)}.csv`;
@@ -475,13 +575,36 @@
         setTimeout(() => URL.revokeObjectURL(url), 10000);
       }
 
+      // Prix moyens déjà connus (aucune requête ici), dans la rareté de chaque transaction.
+      // Les cartes sont enregistrées pour que « Voir le prix » puisse charger un prix manquant d'un clic.
+      function dealsFor(all) {
+        const cards = [...new Map(all
+          .filter((entry) => entry.cardId && entry.title)
+          .map((entry) => [entry.cardId, { id: entry.cardId, title: entry.title, rarity: entry.rarity }])).values()];
+        runtime.priceUi.hydrateCacheForCards(cards);
+        runtime.core.registerCards(cards.map(runtime.core.preserveOwnedMeta));
+        const deals = new Map();
+        for (const entry of all) {
+          const cache = entry.cardId ? runtime.core.cacheMemory.get(entry.cardId) : null;
+          const deal = cache ? dealOf(entry, Number(runtime.priceUi.chooseAverage(cache, null, entry.rarity))) : null;
+          if (!deal) continue;
+          // Une seule vente en 30 jours : la moyenne est peut-être ta propre transaction.
+          const recent = Number(cache.sales?.[entry.rarity]?.recent);
+          deals.set(entryKey(entry), { ...deal, thin: Number.isFinite(recent) && recent <= 1 });
+        }
+        return { deals, cardIds: new Set(cards.map((card) => card.id)) };
+      }
+
       // Calculs qui ne dépendent que du journal : refaits quand il change, pas à chaque touche.
       function prepare(ledger) {
         const all = Object.values(ledger.entries);
         const folded = new Map();
+        const { deals, cardIds } = dealsFor(all);
+        ledgerCardIds = cardIds;
         return {
           ledger,
           all,
+          deals,
           margins: resaleMargins(all),
           firstAt: all.reduce((first, entry) => (!first || entry.at < first ? entry.at : first), null),
           fold: (title) => {
@@ -545,7 +668,7 @@
         let currentList = [];
 
         function render({ focusMore = false } = {}) {
-          const { ledger, all, margins, firstAt, fold } = data;
+          const { ledger, all, margins, deals, firstAt, fold } = data;
           view.kind = kindSelect.value;
           view.rarity = raritySelect.value;
           view.sort = sortSelect.value;
@@ -559,8 +682,9 @@
           const period = PERIODS.find(([key]) => key === view.period) || PERIODS[2];
           const since = Number.isFinite(period[2]) ? Date.now() - period[2] : -Infinity;
           const scoped = filterEntries(all, { since, rarity: view.rarity, query: search.value }, margins, fold);
-          const list = sortEntries(filterEntries(scoped, { kind: view.kind }, margins), view.sort, margins);
+          const list = sortEntries(filterEntries(scoped, { kind: view.kind, deals }, margins), view.sort, margins, deals);
           const summary = summarize(scoped, margins);
+          const dealSummary = summarizeDeals(scoped, deals);
           const balance = balanceChange(ledger.balances, since);
           currentList = list;
 
@@ -577,6 +701,14 @@
             stat('Dépensé', amount(summary.spent), plural(summary.bought, 'achat')),
             stat('Gagné', amount(summary.earned), plural(summary.sold, 'vente')),
             stat('Solde du Marché', signed(net), 'ventes − achats', tone(net)),
+            stat('Vs prix moyen', dealSummary.compared ? signed(dealSummary.gain) : '—',
+              dealSummary.compared
+                ? `${dealSummary.good} bonne${dealSummary.good > 1 ? 's' : ''} affaire${dealSummary.good > 1 ? 's' : ''} • ` +
+                  `${dealSummary.bad} mauvaise${dealSummary.bad > 1 ? 's' : ''}`
+                : 'aucun prix moyen connu',
+              tone(dealSummary.gain),
+              `Ce que tes achats t’ont fait économiser et tes ventes rapporter par rapport au prix moyen actuel de chaque carte. ` +
+              `${dealSummary.compared} transaction${dealSummary.compared > 1 ? 's' : ''} sur ${scoped.length} ont un prix moyen connu.`),
             stat('Reventes', signed(summary.resaleMargin),
               summary.resold
                 ? `${plural(summary.resold, 'carte')} achetée${summary.resold > 1 ? 's' : ''} puis revendue${summary.resold > 1 ? 's' : ''}`
@@ -600,6 +732,8 @@
           if (summary.averageSell != null) facts.push(`vente moyenne ${amount(summary.averageSell)}`);
           if (summary.biggestBuy) facts.push(`plus gros achat ${amount(summary.biggestBuy.price)} (${summary.biggestBuy.title || 'carte inconnue'})`);
           if (summary.biggestSell) facts.push(`plus grosse vente ${amount(summary.biggestSell.price)} (${summary.biggestSell.title || 'carte inconnue'})`);
+          if (dealSummary.buyGap != null) facts.push(`achats ${percent(dealSummary.buyGap)} vs moyenne`);
+          if (dealSummary.sellGap != null) facts.push(`ventes ${percent(dealSummary.sellGap)} vs moyenne`);
           if (facts.length) body.append(el('p', 'wm-ledger-facts', facts.join(' • ')));
 
           if (summary.byRarity.length > 1) {
@@ -652,7 +786,8 @@
               el('span', 'wm-ledger-kind', entry.kind === 'buy' ? 'Achat' : 'Vente'),
               el('span', 'wm-pack-recap-rarity', entry.rarity || '—'),
               title,
-              price
+              price,
+              dealCell(entry, deals.get(entryKey(entry)))
             );
             table.append(row);
           }
@@ -686,7 +821,7 @@
             render();
           }, 120);
         });
-        exportButton.addEventListener('click', () => downloadCsv(currentList, data.margins));
+        exportButton.addEventListener('click', () => downloadCsv(currentList, data.margins, data.deals));
 
         const close = () => {
           overlay.remove();
@@ -705,9 +840,10 @@
           if (event.target === overlay) close();
         });
         // Un relevé fait dans cet onglet (Marché, Mes enchères, solde qui change) met la fenêtre à jour.
+        // Sans journal donné (un prix vient d'arriver), on garde le même et on recalcule les écarts.
         refreshOpenLedger = (next) => {
           if (!overlay.isConnected) return;
-          data = prepare(baseLedger(next, Date.now()));
+          data = prepare(next === undefined ? data.ledger : baseLedger(next, Date.now()));
           render();
         };
 
@@ -742,7 +878,14 @@
         bar.append(toolbarButton);
       }
 
-      return { render, openLedger };
+      // Un prix chargé d'un clic (ici ou ailleurs) met à jour les écarts de la fenêtre ouverte.
+      function onPriceUpdated(id) {
+        if (!refreshOpenLedger || !ledgerCardIds.has(id)) return;
+        clearTimeout(priceRefreshTimer);
+        priceRefreshTimer = setTimeout(() => refreshOpenLedger?.(), 150);
+      }
+
+      return { render, openLedger, onPriceUpdated };
     }
   };
 })();

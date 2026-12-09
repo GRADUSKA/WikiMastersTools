@@ -1118,14 +1118,44 @@ test('les filtres, le tri, le résumé et l’export du bilan', () => {
   assert.equal(`${summary.resold}:${summary.resaleMargin}`, '1:150');
   assert.equal(summary.byRarity.map(r => `${r.rarity}:${r.bought}/${r.spent}:${r.sold}/${r.earned}`).join(), 'L:1/1000:0/0,R:1/100:1/250,C:0/0:1/30');
 
-  const csv = toCsv(sortEntries(entries, 'date-asc', margins), margins);
+  const deals = new Map([['buy:b1', {average:125, gap:-0.2}]]);
+  const csv = toCsv(sortEntries(entries, 'date-asc', margins), margins, deals);
   const lines = csv.slice(1).split('\r\n');
   assert.equal(csv[0], '﻿');
-  assert.equal(lines[0], 'Date;Type;Rareté;Carte;Montant (W);Plus-value (W);Enchère');
-  assert.equal(lines[1], '2026-10-01T10:00:00.000Z;Achat;R;Élan;-100;;b1');
-  assert.equal(lines[2], '2026-10-03T10:00:00.000Z;Vente;R;Élan;250;150;s1');
-  assert.equal(lines[3], "2026-10-04T10:00:00.000Z;Achat;L;'=SOMME(A1);-1000;;b2");
-  assert.equal(lines[4], '2026-10-05T10:00:00.000Z;Vente;C;"Pomme; ""golden""";30;;s2');
+  assert.equal(lines[0], 'Date;Type;Rareté;Carte;Montant (W);Plus-value (W);Prix moyen actuel (W);Écart avec la moyenne (%);Enchère');
+  assert.equal(lines[1], '2026-10-01T10:00:00.000Z;Achat;R;Élan;-100;;125;-20;b1');
+  assert.equal(lines[2], '2026-10-03T10:00:00.000Z;Vente;R;Élan;250;150;;;s1');
+  assert.equal(lines[3], "2026-10-04T10:00:00.000Z;Achat;L;'=SOMME(A1);-1000;;;;b2");
+  assert.equal(lines[4], '2026-10-05T10:00:00.000Z;Vente;C;"Pomme; ""golden""";30;;;;s2');
+});
+
+test('chaque achat ou vente est comparé au prix moyen : bonne affaire, mauvaise ou prix du marché', () => {
+  const {dealOf, summarizeDeals, filterEntries, sortEntries, entryKey} = ledgerApi();
+  const entries = [
+    ledgerEntry('b1','buy',75,'2026-10-01T10:00:00.000Z'),    // 25 % sous la moyenne de 100
+    ledgerEntry('b2','buy',130,'2026-10-02T10:00:00.000Z'),   // 30 % au-dessus
+    ledgerEntry('b3','buy',95,'2026-10-03T10:00:00.000Z'),    // 5 % sous : prix du marché
+    ledgerEntry('s1','sell',150,'2026-10-04T10:00:00.000Z'),  // vendu 50 % au-dessus
+    ledgerEntry('s2','sell',60,'2026-10-05T10:00:00.000Z'),   // vendu 40 % sous
+    ledgerEntry('s3','sell',60,'2026-10-06T10:00:00.000Z')    // pas de moyenne connue
+  ];
+  const deals = new Map();
+  for (const entry of entries.slice(0, 5)) deals.set(entryKey(entry), dealOf(entry, 100));
+  const verdict = id => deals.get(entryKey(entries.find(e => e.id === id)))?.verdict;
+  assert.equal(['b1','b2','b3','s1','s2'].map(verdict).join(), 'good,bad,fair,good,bad');
+  assert.equal(dealOf(entries[0], 0), null);
+  assert.equal(dealOf(entries[0], Number.NaN), null);
+
+  const summary = summarizeDeals(entries, deals);
+  // Gains : +25 (b1), -30 (b2), +5 (b3), +50 (s1), -40 (s2).
+  assert.equal(`${summary.compared}:${summary.gain}:${summary.good}:${summary.bad}`, '5:10:2:2');
+  assert.equal(Math.round(summary.buyGap * 1000), Math.round(((-0.25 + 0.3 - 0.05) / 3) * 1000));
+  assert.equal(summary.sellGap, (0.5 - 0.4) / 2);
+
+  assert.equal(filterEntries(entries, {kind:'good', deals}).map(e => e.id).join(), 'b1,s1');
+  assert.equal(filterEntries(entries, {kind:'bad', deals}).map(e => e.id).join(), 'b2,s2');
+  assert.equal(sortEntries(entries, 'deal-desc', new Map(), deals).map(e => e.id).join(), 's1,b1,b3,b2,s2,s3');
+  assert.equal(sortEntries(entries, 'deal-asc', new Map(), deals).map(e => e.id).join(), 's2,b2,b3,b1,s1,s3');
 });
 
 test('le solde WikiBidous relevé dans l’en-tête donne l’évolution sur la période', () => {
