@@ -773,6 +773,57 @@ test('la valeur estimée d’une catégorie ne compte pas les cartes sans vente 
   assert.match(text, /R100 %2 cartes250 W$/);
 });
 
+test('l’estimation donne le min, le max, la tendance, la plus-value et trie les cartes', () => {
+  const document=documentFixture();
+  const fresh=harness(['features/core.js','features/price-ui.js','features/ranking.js','features/ledger.js'], {document,localStorage:storageFixture(),sessionStorage:storageFixture()});
+  const registry=fresh.window.__wmAverageFeatures, core=registry.core.create();
+  const runtime={core,settings:{isEnabled:() => true},priceLoader:{loadCacheForCards() {},isPending:() => false,isFresh:() => true},modalUi:{showInfoModal() {}}};
+  runtime.priceUi=registry.priceUi.create(runtime);
+  const ranking=registry.ranking.create(runtime);
+  const now=Date.parse('2026-10-05T12:00:00Z');
+  const buy=(id,cardId,price,at) => ({kind:'buy',id,cardId,rarity:'R',price,at,title:cardId});
+  // « a » : trois achats dont le plus ancien est revendu ; un seul exemplaire possédé, donc seul le dernier compte.
+  const held=registry.ledger.heldPurchases([
+    buy('1','a',10,'2026-09-01T00:00:00.000Z'), buy('2','a',20,'2026-09-02T00:00:00.000Z'), buy('3','a',60,'2026-09-03T00:00:00.000Z'),
+    {kind:'sell',id:'4',cardId:'a',rarity:'R',price:90,at:'2026-09-04T00:00:00.000Z',title:'a'}
+  ]);
+  const weekly=[['2026-08-17',100,2],['2026-08-31',50,2],['2026-09-14',90,1],['2026-09-28',120,3]];
+  const rows=[
+    {id:'a', title:'Éclair', rarity:'R', average:100, count:1, sales:{recent:4}, weekly},
+    {id:'b', title:'Balle', rarity:'R', average:30, count:4, sales:{recent:1}},
+    {id:'c', title:'Vieille', rarity:'R', average:5000, count:1, sales:{recent:0}},
+    {id:'d', title:'Mystère', rarity:'R', average:Number.NaN, count:1}
+  ];
+  const cards=rows.map(row => ranking.describeCard(row, held, now));
+  const ids=list => list.map(c => c.row.id).join('');
+
+  // (120×3 + 90×1) / 4 = 112,5 contre (100×2 + 50×2) / 4 = 75 : +50 %.
+  assert.equal(cards[0].trend.change, 0.5);
+  assert.equal(ranking.trendOf([['2026-09-28',120,1],['2026-08-31',50,2]], now), null);
+  assert.equal(cards[0].gain, 40);
+
+  // La carte sans vente ne fausse pas le prix max.
+  const summary=ranking.summarizeCards(cards);
+  assert.equal(summary.min.row.id, 'b');
+  assert.equal(summary.max.row.id, 'a');
+  assert.equal(JSON.stringify([summary.easy, summary.easyValue, summary.trend, summary.bought, summary.paid, summary.gain]), JSON.stringify([1,100,0.5,1,60,40]));
+
+  // Sans valeur connue : en dernier dans les deux sens.
+  assert.equal(ids(ranking.sortCards(cards,'value-desc')), 'badc');
+  assert.equal(ids(ranking.sortCards(cards,'value-asc')), 'abdc');
+  assert.equal(ids(ranking.sortCards(cards,'price-desc')), 'cabd');
+  assert.equal(ids(ranking.sortCards(cards,'title')), 'badc');
+  assert.equal(ids(ranking.filterCards(cards,{query:'eclair'})), 'a');
+  assert.equal(['easy','bought','unsold','unpriced'].map(state => ids(ranking.filterCards(cards,{state}))).join(' '), 'a a c d');
+  assert.match(ranking.cardsToCsv(cards).split('\r\n')[1], /^R;Éclair;1;100;100;4;50;1;60;40;$/);
+
+  const text=ranking.createValuePanel(rows,{described:cards}).textContent.replace(/\s/g,' ');
+  assert.match(text, /Prix min30 WBalle/);
+  assert.match(text, /Prix max100 WÉclair/);
+  assert.match(text, /Tendance 4 sem\.\+50 %sur 1 carte/);
+  assert.match(text, /Plus-value\+40 W1 achat pour 60 W/);
+});
+
 test('le récap natif évite de recréer le DOM quand les prix n’ont pas changé', () => {
   const document=documentFixture();
   const fresh=harness(['features/core.js','features/price-ui.js','features/packs.js'], {document,localStorage:storageFixture(),sessionStorage:storageFixture(),location:{pathname:'/pulls'}});

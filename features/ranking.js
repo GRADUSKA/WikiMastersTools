@@ -6,7 +6,7 @@
       const {
         ALL_COLLECTION_KEY, cardMetaById, cacheMemory, cacheKey,
         storageGet, storageSet, collectionReady, pricesReady, readCollection, mergeTags,
-        readLocalValue, writeLocalValue, RARITIES, isGifImage
+        readLocalValue, writeLocalValue, RARITIES, isGifImage, reportError
       } = runtime.core;
       // Illustration du site uniquement : celle que tous les joueurs voient.
       const isGifCard = (card) => isGifImage(card.imageUrl);
@@ -22,6 +22,18 @@
       let openModalPrice = null;
       // En dessous, le prix repose sur trop peu de ventes pour classer la carte.
       const MIN_RECENT_SALES = 2;
+      const EASY_SALES = 3;
+      const TREND_MS = 28 * 24 * 60 * 60 * 1000;
+      const VALUE_PAGE_SIZE = 100;
+      const VALUE_STATES = [['all', 'Toutes les cartes'], ['easy', 'Faciles à vendre'], ['bought', 'Achetées sur le Marché'],
+        ['unsold', 'Sans vente / 30 j'], ['unpriced', 'Sans prix']];
+      const VALUE_SORTS = [['value-desc', 'Valeur décroissante'], ['value-asc', 'Valeur croissante'],
+        ['price-desc', 'Prix décroissant'], ['price-asc', 'Prix croissant'],
+        ['trend-desc', 'Plus fortes hausses'], ['trend-asc', 'Plus fortes baisses'],
+        ['gain-desc', 'Meilleures plus-values'], ['gain-asc', 'Pires plus-values'],
+        ['sales-desc', 'Plus vendues / 30 j'], ['count-desc', 'Plus d’exemplaires'],
+        ['title', 'Nom (A → Z)'], ['age-asc', 'Prix les plus anciens']];
+      const byTitle = new Intl.Collator('fr');
 
       const salesOf = (entry, rarity) => (entry?.ok && rarity && entry.sales?.[rarity]) || null;
 
@@ -205,6 +217,7 @@
               ...card,
               average,
               sales: salesOf(entry, card.rarity),
+              weekly: entry.weekly?.[card.rarity] || null,
               fetchedAt: Number(entry?.fetchedAt) || 0
             };
           })
@@ -236,11 +249,20 @@
           collectionEntry?.complete === true &&
           rows.length >= candidates.length;
 
+        // Sans le Bilan (désactivé ou illisible), l'estimation s'affiche quand même, sans plus-value.
+        const held = valueMode && runtime.ledger
+          ? await runtime.ledger.loadHeldPurchases().catch((error) => {
+              reportError('estimation (achats)', error);
+              return new Map();
+            })
+          : new Map();
+
         renderRankingModal(
           rows,
           collectionEntry?.fetchedAt || 0,
           {
             valueMode,
+            held,
             incomplete: !isComplete,
             unpricedRows: valueMode ? allUnpricedRows : unpricedRows,
             allUnpricedRows
@@ -271,6 +293,130 @@
         return day ? Number(history[day]) : null;
       }
 
+      // Personne ne l'a achetée en 30 jours : son vieux prix ne dit pas ce qu'elle vaut.
+      const isUnsold = (row) => Boolean(row.sales) && !(Number(row.sales.recent) > 0);
+
+      // Moyenne des 4 dernières semaines face aux 4 précédentes, pondérée par le nombre de ventes.
+      function trendOf(weeks, now = Date.now()) {
+        const average = (from, to) => {
+          let count = 0;
+          let total = 0;
+          for (const [start, price, sales] of Array.isArray(weeks) ? weeks : []) {
+            const at = Date.parse(start);
+            if (!(at >= from && at < to && price > 0 && sales > 0)) continue;
+            count += sales;
+            total += price * sales;
+          }
+          return count >= MIN_RECENT_SALES ? { average: total / count, count } : null;
+        };
+        const recent = average(now - TREND_MS, Infinity);
+        const before = average(now - 2 * TREND_MS, now - TREND_MS);
+        return recent && before
+          ? { change: (recent.average - before.average) / before.average, recent, before }
+          : null;
+      }
+
+      // held : achats du Bilan pas encore revendus. S'il y en a plus que d'exemplaires, seuls les plus récents comptent.
+      function describeCard(row, held = new Map(), now = Date.now()) {
+        const copies = Number(row.count) || 1;
+        const state = !Number.isFinite(row.average) ? 'unpriced' : (isUnsold(row) ? 'unsold' : 'counted');
+        const counted = state === 'counted';
+        const bought = (held.get(`${row.id}:${row.rarity}`) || []).slice(-copies);
+        const paid = bought.reduce((total, purchase) => total + purchase.price, 0);
+        return {
+          row,
+          copies,
+          state,
+          average: state === 'unpriced' ? null : row.average,
+          value: counted ? row.average * copies : null,
+          recent: row.sales ? Number(row.sales.recent) || 0 : null,
+          trend: trendOf(row.weekly, now),
+          bought: bought.length,
+          paid,
+          gain: counted && bought.length ? row.average * bought.length - paid : null
+        };
+      }
+
+      const isEasy = (card) => card.state === 'counted' && card.recent >= EASY_SALES;
+
+      function summarizeCards(cards) {
+        const summary = {
+          min: null, max: null, easy: 0, easyValue: 0, trending: 0, trend: null, bought: 0, paid: 0, gain: 0
+        };
+        let before = 0;
+        let recent = 0;
+        for (const card of cards) {
+          if (card.state !== 'counted') continue;
+          if (!summary.min || card.average < summary.min.average) summary.min = card;
+          if (!summary.max || card.average > summary.max.average) summary.max = card;
+          if (isEasy(card)) {
+            summary.easy += 1;
+            summary.easyValue += card.value;
+          }
+          if (card.trend) {
+            summary.trending += 1;
+            before += card.trend.before.average * card.copies;
+            recent += card.trend.recent.average * card.copies;
+          }
+          if (card.bought) {
+            summary.bought += card.bought;
+            summary.paid += card.paid;
+            summary.gain += card.gain;
+          }
+        }
+        if (before > 0) summary.trend = (recent - before) / before;
+        return summary;
+      }
+
+      // Valeur inconnue (sans prix, sans tendance, jamais achetée) : en dernier quel que soit le sens.
+      function sortCards(cards, sort) {
+        const [name, direction] = sort.split('-');
+        const metric = {
+          value: (card) => card.value,
+          price: (card) => card.average,
+          trend: (card) => card.trend?.change,
+          gain: (card) => card.gain,
+          sales: (card) => card.recent,
+          count: (card) => card.copies,
+          age: (card) => card.row.fetchedAt || null
+        }[name] || (() => null);
+        const sign = direction === 'asc' ? 1 : -1;
+        return [...cards].sort((a, b) => {
+          const left = metric(a) ?? null;
+          const right = metric(b) ?? null;
+          if (left !== right) {
+            if (left === null) return 1;
+            if (right === null) return -1;
+            return (left - right) * sign;
+          }
+          return byTitle.compare(a.row.title, b.row.title);
+        });
+      }
+
+      function filterCards(cards, { state = 'all', query = '' } = {}) {
+        const { foldText } = registry.ledger;
+        const words = foldText(query).split(/\s+/).filter(Boolean);
+        return cards.filter((card) => (
+          (state === 'all' ||
+            (state === 'easy' ? isEasy(card) : state === 'bought' ? card.bought > 0 : card.state === state)) &&
+          (!words.length || words.every((word) => foldText(card.row.title).includes(word)))
+        ));
+      }
+
+      function cardsToCsv(cards) {
+        const round = (value) => (Number.isFinite(value) ? Math.round(value) : '');
+        return registry.ledger.csvText([
+          ['Rareté', 'Carte', 'Exemplaires', 'Prix moyen (W)', 'Valeur (W)', 'Ventes / 30 j',
+            'Tendance 4 semaines (%)', 'Exemplaires achetés', 'Payé (W)', 'Plus-value (W)', 'Prix relevé le'],
+          ...cards.map((card) => [
+            card.row.rarity || '', card.row.title, card.copies, round(card.average), round(card.value),
+            card.recent ?? '', card.trend ? Math.round(card.trend.change * 100) : '',
+            card.bought || '', card.bought ? round(card.paid) : '', round(card.gain ?? NaN),
+            card.row.fetchedAt ? new Date(card.row.fetchedAt).toISOString() : ''
+          ])
+        ]);
+      }
+
       // Prix moyen × exemplaires possédés, pour les cartes données : la catégorie choisie dans les filtres.
       function estimateValue(rows) {
         const estimate = { total: 0, counted: 0, copies: 0, unpriced: 0, unsold: 0, unsoldValue: 0, byRarity: new Map() };
@@ -282,8 +428,7 @@
           }
           const copies = Number(row.count) || 1;
           const value = row.average * copies;
-          // Personne ne l'a achetée en 30 jours : son vieux prix ne dit pas ce qu'elle vaut.
-          if (row.sales && !(Number(row.sales.recent) > 0)) {
+          if (isUnsold(row)) {
             estimate.unsold += 1;
             estimate.unsoldValue += value;
             continue;
@@ -301,16 +446,35 @@
         return estimate;
       }
 
+      const el = (tag, className, text) => {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text != null) node.textContent = text;
+        return node;
+      };
+      const actionButton = (className, text, onClick) => {
+        const button = el('button', className, text);
+        button.type = 'button';
+        button.addEventListener('click', onClick);
+        return button;
+      };
+      const watts = (value) => `${formatAverage(Math.round(value))} W`;
+      const signedWatts = (value) => `${value > 0 ? '+' : value < 0 ? '−' : ''}${watts(Math.abs(value))}`;
+      const signedPercent = (ratio) => {
+        const value = Math.round(ratio * 100);
+        return `${value > 0 ? '+' : value < 0 ? '−' : ''}${formatAverage(Math.abs(value))} %`;
+      };
+      const sharePercent = (share) => `${share > 0 && share < 1 ? '< 1' : Math.round(share)} %`;
+      const tone = (value) => (value > 0 ? 'is-positive' : value < 0 ? 'is-negative' : '');
+
       // whole : toute la collection, sans filtre ; seule sa valeur est suivie de semaine en semaine.
-      function createValuePanel(rows, { label = 'Toute la collection', whole = false } = {}) {
+      // onState / onRarity : un clic sur une case ou une barre filtre la liste.
+      function createValuePanel(rows, {
+        label = 'Toute la collection', whole = false, described = rows.map((row) => describeCard(row)),
+        state = 'all', rarity: activeRarity = '', onState = null, onRarity = null
+      } = {}) {
         const estimate = estimateValue(rows);
-        const el = (tag, className, text) => {
-          const node = document.createElement(tag);
-          if (className) node.className = className;
-          if (text != null) node.textContent = text;
-          return node;
-        };
-        const watts = (value) => `${formatAverage(Math.round(value))} W`;
+        const summary = summarizeCards(described);
         const cards = (count) => `${formatAverage(count)} carte${count > 1 ? 's' : ''}`;
 
         const panel = el('div', 'wm-value-panel');
@@ -332,18 +496,47 @@
         }
 
         const stats = el('div', 'wm-ledger-stats');
-        const addStat = (name, value, detail) => {
-          const box = el('div', 'wm-ledger-stat');
+        const addStat = (name, value, detail, { hint = '', className = '', filter = null } = {}) => {
+          const clickable = Boolean(filter && onState);
+          const active = clickable && state === filter;
+          const classes = `wm-ledger-stat ${clickable ? 'wm-value-action' : ''} ${active ? 'is-active' : ''} ${className}`
+            .replace(/\s+/g, ' ').trim();
+          const box = clickable
+            ? actionButton(classes, null, () => onState(active ? 'all' : filter))
+            : el('div', classes);
+          if (clickable) box.setAttribute('aria-pressed', String(active));
           box.append(el('span', 'wm-ledger-stat-label', name), el('strong', null, value), el('small', null, detail));
+          box.title = [hint, clickable && (active ? 'Clic : revoir toutes les cartes' : 'Clic : voir ces cartes')].filter(Boolean).join('\n');
           stats.append(box);
         };
+        const priceHint = 'Prix moyen d’un exemplaire, parmi les cartes comptées dans le total';
+        addStat('Prix min', summary.min ? watts(summary.min.average) : '—', summary.min?.row.title || 'aucun prix connu', { hint: priceHint });
+        addStat('Prix max', summary.max ? watts(summary.max.average) : '—', summary.max?.row.title || 'aucun prix connu', { hint: priceHint });
         addStat('Valeur moyenne', estimate.copies ? watts(estimate.total / estimate.copies) : '—', 'par exemplaire');
+        addStat('Tendance 4 sem.', summary.trend == null ? '—' : signedPercent(summary.trend), summary.trending
+          ? `sur ${cards(summary.trending)} à l’historique connu`
+          : 'historique à charger avec « Valeurs »', {
+          className: tone(summary.trend),
+          hint: 'Prix moyen des 4 dernières semaines comparé aux 4 précédentes, pour les cartes vendues au moins ' +
+            `${MIN_RECENT_SALES} fois dans chaque période`
+        });
+        addStat('Facile à vendre', watts(summary.easyValue), `${cards(summary.easy)} • reste ${watts(estimate.total - summary.easyValue)}`, {
+          filter: 'easy',
+          hint: `Cartes vendues au moins ${EASY_SALES} fois en 30 jours. Le prix du reste repose sur peu de ventes, il est moins sûr.`
+        });
+        addStat('Plus-value', summary.bought ? signedWatts(summary.gain) : '—', summary.bought
+          ? `${summary.bought} achat${summary.bought > 1 ? 's' : ''} pour ${watts(summary.paid)}`
+          : 'aucun achat connu du Bilan', {
+          filter: 'bought',
+          className: tone(summary.gain),
+          hint: 'Ce que valent au prix moyen les cartes achetées sur le Marché et pas encore revendues, moins ce que tu les as payées'
+        });
         addStat('Sans vente / 30 j', cards(estimate.unsold), estimate.unsold
           ? `non comptée${estimate.unsold > 1 ? 's' : ''} (${watts(estimate.unsoldValue)} à leur dernier prix)`
-          : 'toutes les cartes au prix connu comptent');
+          : 'toutes les cartes au prix connu comptent', { filter: 'unsold' });
         addStat('Sans prix', cards(estimate.unpriced), estimate.unpriced
           ? `non comptée${estimate.unpriced > 1 ? 's' : ''} : prix jamais chargé ou aucune vente`
-          : 'tous les prix sont connus');
+          : 'tous les prix sont connus', { filter: 'unpriced' });
         panel.append(hero, stats);
 
         const rarities = el('div', 'wm-value-rarities');
@@ -355,11 +548,18 @@
           bar.max = 100;
           bar.value = share;
           bar.setAttribute('aria-label', `Part de la rareté ${rarity || 'inconnue'}`);
-          const row = el('div', 'wm-value-row');
+          const active = Boolean(rarity) && activeRarity === rarity;
+          const row = rarity && onRarity
+            ? actionButton('wm-value-row wm-value-action', null, () => onRarity(active ? '' : rarity))
+            : el('div', 'wm-value-row');
+          if (rarity && onRarity) {
+            row.title = active ? 'Clic : revoir toutes les raretés' : `Clic : voir seulement les ${rarity}`;
+            row.setAttribute('aria-pressed', String(active));
+          }
           row.append(
             el('span', 'wm-pack-recap-rarity', rarity || '—'),
             bar,
-            el('span', 'wm-value-share', `${share > 0 && share < 1 ? '< 1' : Math.round(share)} %`),
+            el('span', 'wm-value-share', sharePercent(share)),
             el('span', 'wm-value-cards', cards(group.cards)),
             el('strong', null, watts(group.value))
           );
@@ -369,6 +569,227 @@
         return panel;
       }
 
+      function trendPill(trend) {
+        const cell = el('span', 'wm-ledger-deal wm-value-trend');
+        if (!trend) {
+          cell.append(el('small', null, '—'));
+          cell.title = 'Pas assez de ventes connues pour une tendance. « ↻ » ou « Valeurs » charge l’historique de la carte.';
+          return cell;
+        }
+        if (Math.abs(trend.change) >= 0.05) cell.classList.add(trend.change > 0 ? 'is-good' : 'is-bad');
+        cell.append(el('b', 'wm-ledger-pill', signedPercent(trend.change)));
+        cell.title = `4 dernières semaines : ${watts(trend.recent.average)} (${trend.recent.count} ventes)\n` +
+          `4 semaines d’avant : ${watts(trend.before.average)} (${trend.before.count} ventes)`;
+        return cell;
+      }
+
+      // Contenu de la fenêtre « Estimation » : totaux de la catégorie, puis ses cartes (ou la comparaison des étiquettes).
+      // Les outils de la liste restent en place quand un prix arrive : la recherche garde le curseur.
+      function createValueView({ held, compareTags, onRarity, onTag, onListChange }) {
+        const root = el('div', 'wm-value-view');
+        const summaryBox = el('div');
+        const tools = el('div', 'wm-ledger-filters wm-value-tools');
+        const table = el('div', 'wm-ledger-list wm-value-list');
+        root.append(summaryBox, tools, table);
+
+        const select = (options, label) => {
+          const node = el('select', 'wm-ranking-filter-tag');
+          node.setAttribute('aria-label', label);
+          for (const [value, text] of options) {
+            const option = el('option', null, text);
+            option.value = value;
+            node.append(option);
+          }
+          node.value = options[0][0];
+          return node;
+        };
+        const stateSelect = select(VALUE_STATES, 'Cartes affichées');
+        const sortSelect = select(VALUE_SORTS, 'Tri');
+        const search = el('input', 'wm-ledger-search');
+        search.type = 'search';
+        search.placeholder = 'Rechercher une carte…';
+        search.setAttribute('aria-label', 'Rechercher une carte');
+        const exportButton = actionButton('wm-tool-button', 'Exporter (CSV)', () => {
+          registry.ledger.downloadCsv(cardsToCsv(listed), 'estimation-wikimasters');
+        });
+        exportButton.title = 'Télécharge toutes les cartes de la liste, même celles pas encore affichées';
+        const compareButton = actionButton('wm-tool-button', '', () => {
+          comparing = !comparing;
+          paintList();
+        });
+        tools.append(stateSelect, search, sortSelect, exportButton, compareButton);
+
+        let rows = [];
+        let options = {};
+        let cards = [];
+        let listed = [];
+        let shown = VALUE_PAGE_SIZE;
+        let comparing = false;
+
+        function setState(state) {
+          stateSelect.value = state;
+          comparing = false;
+          shown = VALUE_PAGE_SIZE;
+          paint(rows, options);
+          onListChange();
+          tools.scrollIntoView({ block: 'start' });
+        }
+
+        function cardRow(card, total) {
+          const { row } = card;
+          const entry = cacheMemory.get(row.id);
+          const pending = runtime.priceLoader.isPending(row.id);
+          const canAsk = !pending && !runtime.priceLoader.isBlocked() &&
+            (!runtime.priceLoader.isFresh(entry) || (card.average != null && !entry?.weekly));
+          const ask = (className, text, hint) => {
+            const button = actionButton(className, text, () => {
+              runtime.priceLoader.loadCacheForCards([row], { manual: true, force: true });
+            });
+            button.title = hint;
+            return button;
+          };
+
+          const info = el('span', 'wm-value-card');
+          info.append(runtime.wishlistLink?.titleLink(row.title, 'wm-ledger-title') || el('span', 'wm-ledger-title', row.title));
+          const meta = el('small');
+          if (card.copies > 1) meta.append(el('b', 'wm-ranking-count', `×${card.copies}`));
+          if (card.bought) {
+            const paid = `${card.bought > 1 ? `${card.bought} achetés` : 'acheté'} ${watts(card.paid)}`;
+            meta.append(el('span', tone(card.gain), card.gain == null ? paid : `${paid} • ${signedWatts(card.gain)}`));
+          }
+          if (meta.childNodes.length) info.append(meta);
+
+          const price = el('span', 'wm-ledger-price');
+          if (card.average != null) {
+            price.append(watts(card.average));
+            if (pending) price.append(el('small', null, 'Prix…'));
+            else if (row.sales) price.append(el('small', null, salesLabel(row.sales)));
+          } else if (pending) {
+            price.append(el('small', null, 'Prix…'));
+          } else if (canAsk) {
+            price.append(ask('wm-ledger-ask', 'Voir le prix', 'Charger le prix moyen de cette carte (une requête)'));
+          } else {
+            price.append(el('small', null, entry?.ok ? 'aucune vente connue' : '—'));
+          }
+
+          const value = el('span', 'wm-ledger-price');
+          if (card.value != null) {
+            value.append(watts(card.value), el('small', null, total > 0 ? sharePercent(card.value / total * 100) : ''));
+          } else {
+            value.append(el('small', null, 'non comptée'));
+          }
+
+          const refresh = el('span', 'wm-value-refresh');
+          if (canAsk && card.average != null) {
+            const button = ask('wm-ledger-refresh', '↻', 'Actualiser le prix et la tendance de cette carte (une requête)');
+            button.setAttribute('aria-label', `Actualiser le prix de ${row.title}`);
+            refresh.append(button);
+          }
+
+          const line = el('div', `wm-value-card-row ${card.state === 'counted' ? '' : 'is-uncounted'}`.trim());
+          line.append(el('span', 'wm-pack-recap-rarity', row.rarity || '—'), info, trendPill(card.trend), price, value, refresh);
+          return line;
+        }
+
+        function paintCards() {
+          const total = cards.reduce((sum, card) => sum + (card.value || 0), 0);
+          if (!listed.length) {
+            table.replaceChildren(el('p', 'wm-gif-empty', options.note === ' • chargement…'
+              ? 'Chargement des cartes…'
+              : 'Aucune carte ne correspond à ces filtres.'));
+            return;
+          }
+          const heading = el('div', 'wm-value-card-row wm-value-heading');
+          for (const text of ['', `Carte (${formatAverage(listed.length)})`, 'Tendance', 'Prix moyen', 'Valeur • part', '']) {
+            heading.append(el('span', null, text));
+          }
+          const remaining = listed.length - shown;
+          table.replaceChildren(heading, ...listed.slice(0, shown).map((card) => cardRow(card, total)));
+          if (remaining > 0) {
+            table.append(actionButton('wm-tool-button wm-ledger-more', `Afficher plus (${formatAverage(remaining)} restante${remaining > 1 ? 's' : ''})`, () => {
+              shown += VALUE_PAGE_SIZE;
+              paintList();
+            }));
+          }
+        }
+
+        function paintTags() {
+          const groups = compareTags()
+            .map((group) => ({ ...group, estimate: estimateValue(group.rows) }))
+            // « Sans étiquette » en dernier et hors échelle : ce gros reste écraserait les barres des autres.
+            .sort((a, b) => Boolean(a.untagged) - Boolean(b.untagged) ||
+              b.estimate.total - a.estimate.total || byTitle.compare(a.name, b.name));
+          const best = groups.find((group) => !group.untagged)?.estimate.total || 0;
+          table.replaceChildren(
+            el('p', 'wm-ledger-facts', 'D’après les étiquettes que l’extension connaît déjà : il peut manquer quelques cartes. Une carte à deux étiquettes compte dans les deux.'),
+            ...groups.map((group) => {
+              const count = group.rows.length;
+              const known = group.cardCount > count ? `${count} sur ${group.cardCount}` : formatAverage(count);
+              const bar = el('progress', 'wm-value-bar');
+              bar.max = 100;
+              bar.value = best > 0 ? group.estimate.total / best * 100 : 0;
+              bar.setAttribute('aria-hidden', 'true');
+              if (group.untagged) bar.style.visibility = 'hidden';
+              const line = actionButton('wm-value-tag-row wm-value-action', null, () => {
+                comparing = false;
+                onTag(group.key);
+              });
+              line.title = `Voir les cartes « ${group.name} »`;
+              const name = el('span', 'wm-ledger-title');
+              if (/^#[0-9a-f]{3,8}$/i.test(group.color || '')) {
+                const dot = el('span', 'wm-ranking-tag-dot');
+                dot.style.background = group.color;
+                name.append(dot);
+              }
+              name.append(group.name);
+              const detail = `${known} carte${count > 1 ? 's' : ''}${group.estimate.unpriced ? ` • ${formatAverage(group.estimate.unpriced)} sans prix` : ''}`;
+              line.append(name, bar, el('small', null, detail), el('strong', null, watts(group.estimate.total)));
+              return line;
+            })
+          );
+        }
+
+        function paintList() {
+          for (const node of [stateSelect, search, sortSelect, exportButton]) node.hidden = comparing;
+          compareButton.textContent = comparing ? 'Revenir aux cartes' : 'Comparer les étiquettes';
+          listed = sortCards(filterCards(cards, { state: stateSelect.value, query: search.value }), sortSelect.value);
+          exportButton.disabled = !listed.length;
+          if (comparing) paintTags();
+          else paintCards();
+        }
+
+        function paint(nextRows, nextOptions) {
+          rows = nextRows;
+          options = nextOptions;
+          const now = Date.now();
+          cards = rows.map((row) => describeCard(row, held, now));
+          summaryBox.replaceChildren(createValuePanel(rows, {
+            ...options, described: cards, state: stateSelect.value, onState: setState, onRarity
+          }));
+          paintList();
+        }
+
+        const restart = () => {
+          shown = VALUE_PAGE_SIZE;
+          paint(rows, options);
+          onListChange();
+        };
+        stateSelect.addEventListener('change', restart);
+        sortSelect.addEventListener('change', restart);
+        let searchTimer = null;
+        search.addEventListener('input', () => {
+          clearTimeout(searchTimer);
+          searchTimer = setTimeout(restart, 120);
+        });
+
+        return {
+          root,
+          paint,
+          listedRows: () => listed.map((card) => card.row),
+          restart: () => { shown = VALUE_PAGE_SIZE; }
+        };
+      }
+
       function renderRankingModal(rows, collectionFetchedAt, status = {}) {
         const valueMode = status.valueMode === true;
         const salesEnabled = !valueMode && runtime.settings.isEnabled('rankingSales');
@@ -376,7 +797,8 @@
         overlay.className = 'wm-modal-overlay wm-ranking-overlay';
 
         const modal = document.createElement('div');
-        modal.className = `wm-modal wm-ranking-modal ${salesEnabled ? 'wm-ranking-sales-enabled' : 'wm-ranking-sales-disabled'}`;
+        modal.className = `wm-modal wm-ranking-modal ${salesEnabled ? 'wm-ranking-sales-enabled' : 'wm-ranking-sales-disabled'}` +
+          `${valueMode ? ' wm-ledger-modal' : ''}`;
 
         const header = document.createElement('div');
         header.className = 'wm-ranking-header';
@@ -675,15 +1097,51 @@
             const average = chooseAverage(entry, null, row.rarity || null);
             row.average = average == null ? Number.NaN : average;
             row.sales = salesOf(entry, row.rarity);
+            row.weekly = entry.weekly?.[row.rarity] || null;
+            row.fetchedAt = Number(entry.fetchedAt) || 0;
           }
           return entry;
         };
+
+        const setFilter = (control, value) => {
+          control.value = value;
+          applyFilters();
+        };
+        const valueView = !valueMode ? null : createValueView({
+          held: status.held,
+          compareTags,
+          onRarity: (rarity) => setFilter(raritySelect, rarity),
+          onTag: (key) => {
+            setFilter(tagSelect, key);
+            list.scrollTop = 0;
+          },
+          onListChange: () => values.refresh()
+        });
+        if (valueView) list.append(valueView.root);
+
+        // Une ligne par étiquette, avec les autres filtres (rareté, favoris, doublons…) déjà appliqués.
+        function compareTags() {
+          const groups = new Map([...knownTags].map(([key, tag]) => [tag.name, { ...tag, key, rows: [] }]));
+          const untagged = { key: UNTAGGED_KEY, name: 'Sans étiquette', untagged: true, rows: [] };
+          for (const { row } of filterableRows) {
+            if (!matchesFilters(row)) continue;
+            const tags = rowTags(row);
+            if (!tags.length) untagged.rows.push(row);
+            for (const tag of tags) groups.get(tag.name)?.rows.push(row);
+          }
+          // Étiquette déjà ouverte : la liste renvoyée par le site est la bonne.
+          for (const group of groups.values()) {
+            const fetched = fetchedResults.get(group.key);
+            if (fetched?.state === 'ready') group.rows = fetched.rows.map(({ row }) => row).filter(matchesFilters);
+          }
+          return [...groups.values(), untagged].filter((group) => group.rows.length);
+        }
 
         // Jamais chargés d'abord, puis trop anciens, dans l'ordre de la liste affichée.
         const values = runtime.priceUi.createValuesControl(() => {
           const unknown = [];
           const old = [];
-          for (const { row } of visibleRows) {
+          for (const row of valueView ? valueView.listedRows() : visibleRows.map((entry) => entry.row)) {
             const entry = priceEntry(row);
             if (runtime.priceLoader.isPending(row.id) || runtime.priceLoader.isFresh(entry)) continue;
             (entry?.ok ? old : unknown).push(row);
@@ -694,15 +1152,16 @@
         let summary = { note: '', label: '', whole: false };
         const paintSummary = () => {
           const visibleCards = visibleRows.map(({ row }) => row);
-          const estimate = estimateValue(visibleCards);
           const plural = visibleRows.length > 1 ? 's' : '';
-          values.refresh();
 
-          if (valueMode) {
+          if (valueView) {
             filterCount.textContent = `${visibleRows.length} carte${plural}${summary.note}`;
-            list.replaceChildren(createValuePanel(visibleCards, summary));
+            valueView.paint(visibleCards, summary);
+            values.refresh();
             return;
           }
+          values.refresh();
+          const estimate = estimateValue(visibleCards);
           filterCount.textContent = `${visibleRows.length} carte${plural}` +
             `${estimate.total > 0 ? ` • ≈ ${formatAverage(Math.round(estimate.total))} W` : ''}` +
             `${estimate.unpriced ? ` • ${estimate.unpriced} sans prix chargé` : ''}${summary.note}`;
@@ -716,7 +1175,11 @@
           summaryTimer ??= setTimeout(() => {
             summaryTimer = null;
             if (closed) return;
-            for (const { row } of visibleRows) if (updatedIds.has(row.id)) readRowPrice(row);
+            // Même les cartes hors de la catégorie affichée : le lot continue quand on en change.
+            const fetchedRows = [...fetchedResults.values()].flatMap((result) => result.rows || []);
+            for (const { row } of [...filterableRows, ...fetchedRows, ...visibleRows]) {
+              if (updatedIds.has(row.id)) readRowPrice(row);
+            }
             updatedIds.clear();
             paintSummary();
           }, 200);
@@ -937,7 +1400,16 @@
               ? chooseAverage(entry, null, card.rarity || null)
               : Number.NaN;
 
-            return { row: { ...card, average, sales: salesOf(entry, card.rarity) }, index: null };
+            return {
+              row: {
+                ...card,
+                average: average == null ? Number.NaN : average,
+                sales: salesOf(entry, card.rarity),
+                weekly: entry?.weekly?.[card.rarity] || null,
+                fetchedAt: Number(entry?.fetchedAt) || 0
+              },
+              index: null
+            };
           }).sort(byPriceThenTitle);
         };
 
@@ -962,6 +1434,14 @@
             if (currentKey === key) applyFilters();
           });
         };
+
+        // Tous les filtres sauf l'étiquette.
+        const matchesFilters = (row) => (
+          (!starredInput.checked || row.starred) &&
+          (!raritySelect.value || row.rarity === raritySelect.value) &&
+          (!duplicatesInput.checked || (Number(row.count) || 1) > 1) &&
+          (!salesInput.checked || !row.sales || (Number(row.sales.recent) || 0) >= MIN_RECENT_SALES)
+        );
 
         const applyFilters = () => {
           const starredOnly = starredInput.checked;
@@ -1009,12 +1489,9 @@
           if (result?.state === 'error') note = ' • liste peut-être incomplète';
 
           visibleRows = pool.filter(({ row }) => (
-            (!starredOnly || row.starred) &&
+            matchesFilters(row) &&
             (!untaggedOnly || rowTags(row).length === 0) &&
-            (!gifOnly || isGifCard(row)) &&
-            (!rarity || row.rarity === rarity) &&
-            (!duplicatesOnly || (Number(row.count) || 1) > 1) &&
-            (!regularSalesOnly || !row.sales || (Number(row.sales.recent) || 0) >= MIN_RECENT_SALES)
+            (!gifOnly || isGifCard(row))
           ));
 
           const label = [
@@ -1024,7 +1501,8 @@
             duplicatesOnly && 'Doublons',
             regularSalesOnly && `≥ ${MIN_RECENT_SALES} ventes / 30 j`
           ].filter(Boolean).join(' • ');
-          summary = { note, label: label || 'Toute la collection', whole: !filterActive && !status.incomplete };
+          summary = { note, rarity, label: label || 'Toute la collection', whole: !filterActive && !status.incomplete };
+          valueView?.restart();
           paintSummary();
           if (valueMode) return;
 
@@ -1268,7 +1746,10 @@
       });
 
 
-      return { openRankingModal, onPriceUpdated, estimateValue, createValuePanel };
+      return {
+        openRankingModal, onPriceUpdated, estimateValue, createValuePanel,
+        describeCard, summarizeCards, sortCards, filterCards, trendOf, cardsToCsv
+      };
     }
   };
 })();

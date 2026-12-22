@@ -166,7 +166,7 @@
 
   // Une vente reprend l'achat le plus ancien encore non revendu de la même carte, dans la même rareté :
   // acheter et vendre plusieurs fois la même carte donne une plus-value par revente.
-  function resaleMargins(entries) {
+  function matchResales(entries) {
     const bought = new Map();
     const margins = new Map();
     const ordered = [...entries].sort((a, b) => (
@@ -186,8 +186,12 @@
       }
     }
 
-    return margins;
+    return { margins, held: bought };
   }
+
+  const resaleMargins = (entries) => matchResales(entries).margins;
+  // Achats pas encore revendus, du plus ancien au plus récent, rangés par « carte:rareté ».
+  const heldPurchases = (entries) => matchResales(entries).held;
 
   const foldText = (text) => String(text ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 
@@ -350,9 +354,22 @@
     return /[";\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
   }
 
+  const csvText = (lines) => `﻿${lines.map((line) => line.map(csvCell).join(';')).join('\r\n')}`;
+
+  function downloadCsv(text, name) {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${name}-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
   function toCsv(entries, margins, deals = new Map()) {
     const lines = [['Date', 'Type', 'Rareté', 'Carte', 'Montant (W)', 'Plus-value (W)',
-      'Prix moyen du moment (W)', 'Prix moyen actuel (W)', 'Écart avec la moyenne (%)', 'Enchère'].join(';')];
+      'Prix moyen du moment (W)', 'Prix moyen actuel (W)', 'Écart avec la moyenne (%)', 'Enchère']];
     for (const entry of entries) {
       const deal = deals.get(entryKey(entry));
       lines.push([
@@ -366,14 +383,15 @@
         deal?.now ? Math.round(deal.now) : '',
         deal ? Math.round(deal.gap * 100) : '',
         entry.id
-      ].map(csvCell).join(';'));
+      ]);
     }
-    return `﻿${lines.join('\r\n')}`;
+    return csvText(lines);
   }
 
   registry.ledger = {
     entryKey, normalizeEntry, mergeLedger, unionLedgers, addBalance, parseBalance, resaleMargins,
     filterEntries, sortEntries, summarize, balanceChange, toCsv, dealOf, averageAt, compareDeal, summarizeDeals,
+    heldPurchases, foldText, csvText, downloadCsv,
 
     create(runtime) {
       const { isCollectionPage, readStored, updateStored, readLocalValue, writeLocalValue, reportError } = runtime.core;
@@ -637,17 +655,6 @@
           .filter(Boolean);
       }
 
-      function downloadCsv(entries, margins, deals) {
-        const url = URL.createObjectURL(new Blob([toCsv(entries, margins, deals)], { type: 'text/csv;charset=utf-8' }));
-        const link = el('a');
-        link.href = url;
-        link.download = `bilan-wikibidous-${new Date().toISOString().slice(0, 10)}.csv`;
-        document.body.append(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 10000);
-      }
-
       // Prix moyens déjà connus (aucune requête ici), dans la rareté de chaque transaction.
       // Les cartes sont enregistrées pour que « Voir le prix » puisse charger un prix manquant d'un clic.
       function dealsFor(all) {
@@ -837,7 +844,6 @@
 
           const table = el('div', 'wm-ledger-list');
           table.append(el('div', 'wm-ledger-legend', 'Écart • moyenne du moment → aujourd’hui'));
-          const linkCards = Boolean(runtime.wishlistLink) && runtime.settings.isEnabled('wishlistLink');
           for (const entry of list.slice(0, shown)) {
             const row = el('div', `wm-ledger-row is-${entry.kind}`);
             const resale = margins.get(entryKey(entry));
@@ -847,14 +853,8 @@
               note.title = `Acheté le ${dateTime(resale.boughtAt)}`;
               price.append(note);
             }
-            let title = el('span', 'wm-ledger-title', entry.title || 'Carte inconnue');
-            if (entry.title && linkCards) {
-              title = el('a', 'wm-ledger-title', entry.title);
-              title.href = runtime.wishlistLink.wishUrl(entry.title);
-              title.target = '_blank';
-              title.rel = 'noopener';
-              title.title = 'Ouvrir la fiche de la carte dans « Toutes les cartes »';
-            }
+            const title = (entry.title && runtime.wishlistLink?.titleLink(entry.title, 'wm-ledger-title')) ||
+              el('span', 'wm-ledger-title', entry.title || 'Carte inconnue');
             row.append(
               el('span', 'wm-ledger-date', dateTime(entry.at)),
               el('span', 'wm-ledger-kind', entry.kind === 'buy' ? 'Achat' : 'Vente'),
@@ -895,7 +895,7 @@
             render();
           }, 120);
         });
-        exportButton.addEventListener('click', () => downloadCsv(currentList, data.margins, data.deals));
+        exportButton.addEventListener('click', () => downloadCsv(toCsv(currentList, data.margins, data.deals), 'bilan-wikibidous'));
 
         const close = () => {
           overlay.remove();
@@ -960,7 +960,14 @@
         priceRefreshTimer = setTimeout(() => refreshOpenLedger?.(), 150);
       }
 
-      return { render, openLedger, onPriceUpdated };
+      // Pour l'Estimation : ce que les cartes encore possédées ont coûté.
+      async function loadHeldPurchases() {
+        if (!enabled()) return new Map();
+        await restored;
+        return heldPurchases(Object.values(baseLedger(await readStored(LEDGER_KEY), Date.now()).entries));
+      }
+
+      return { render, openLedger, onPriceUpdated, loadHeldPurchases };
     }
   };
 })();

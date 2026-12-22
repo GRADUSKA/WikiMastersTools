@@ -70,6 +70,14 @@ paquet réel n'est consommé par ces tests.
 
 *Heure de Paris*
 
+- **22/12/2026 — v4.51.0** — « Estimation » montre les cartes de la catégorie choisie et ce qu'elles valent vraiment :
+  - prix min et prix max de tes cartes dans la catégorie (les cartes sans vente depuis 30 jours ne comptent pas, comme pour le total) ;
+  - liste des cartes sous les totaux : prix moyen, valeur, part du total, ventes sur 30 jours, « ↻ » par ligne, avec recherche, douze tris et export CSV. « Valeurs » charge les prix des cartes de cette liste ;
+  - tendance sur 4 semaines, par carte et pour la catégorie : prix moyen des 4 dernières semaines comparé aux 4 précédentes. Elle apparaît pour les cartes dont le prix a été chargé depuis la v4.50 et qui ont au moins 2 ventes dans chaque période ;
+  - plus-value : les cartes achetées sur le Marché et pas encore revendues (d'après le Bilan), comparées à leur prix moyen actuel ;
+  - « Facile à vendre » : la part du total portée par des cartes vendues au moins 3 fois en 30 jours ;
+  - un clic sur une case (facile à vendre, plus-value, sans vente, sans prix) ou sur une barre de rareté filtre la liste ;
+  - « Comparer les étiquettes » : la valeur de chaque étiquette, un clic pour l'ouvrir.
 - **22/12/2026 — v4.50.0** — Bilan au prix du moment, estimation à part, et stockage allégé :
   - Bilan : chaque achat et chaque vente est jugé d'après le prix moyen de la carte au moment de la transaction (la semaine en question), retrouvé dans l'historique du site, même pour une transaction déjà passée (il remonte à environ six mois). Sous la pastille : « moyenne du moment → aujourd'hui ». Tant que le prix du moment n'est pas connu, la comparaison se fait au prix actuel (« auj. ») ;
   - si ta transaction est la seule vente de sa semaine, la semaine d'avant sert de repère, au lieu de comparer la carte à elle-même ;

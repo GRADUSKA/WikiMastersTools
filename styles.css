@@ -701,6 +701,149 @@ a.wm-ledger-title:hover {
   background: #bf94ff;
 }
 
+/* Huit cases : deux lignes de quatre, puis deux colonnes sur petit écran. */
+@media (min-width: 621px) {
+  .wm-value-panel .wm-ledger-stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.wm-value-panel .wm-ledger-stat {
+  min-width: 0;
+}
+
+.wm-value-panel .wm-ledger-stat small {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* Case, barre ou étiquette cliquable : même dessin que les autres, avec un survol. */
+.wm-value-action {
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wm-value-row.wm-value-action,
+.wm-value-tag-row {
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 12px;
+}
+
+.wm-value-action:hover,
+.wm-value-action:focus-visible {
+  border-color: rgba(191, 148, 255, 0.55);
+  outline: none;
+}
+
+.wm-value-action.is-active,
+.wm-value-action[aria-pressed="true"] {
+  border-color: #bf94ff;
+  background: rgba(191, 148, 255, 0.14);
+}
+
+/* Les outils restent visibles pendant qu'on fait défiler les cartes. */
+.wm-value-tools {
+  position: sticky;
+  z-index: 1;
+  top: -6px;
+  margin-top: 8px;
+  padding: 10px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: #111512;
+}
+
+.wm-value-tools > [hidden] {
+  display: none;
+}
+
+.wm-value-list {
+  gap: 0;
+  padding: 0 8px 8px;
+}
+
+.wm-value-list .wm-ledger-more {
+  margin-top: 12px;
+}
+
+.wm-value-list .wm-ledger-facts {
+  padding: 10px 0;
+}
+
+.wm-value-card-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 84px 104px 84px 20px;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  font-size: 13px;
+}
+
+.wm-value-heading {
+  min-height: 0;
+  color: #94a3b8;
+  font-size: 11px;
+}
+
+.wm-value-heading > :nth-child(n + 3) {
+  text-align: right;
+}
+
+.wm-value-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wm-value-card small {
+  color: #94a3b8;
+  font-size: 11px;
+}
+
+.wm-value-card .wm-ranking-count {
+  margin: 0 6px 0 0;
+}
+
+.wm-value-card-row .wm-ledger-price small {
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.wm-value-card-row.is-uncounted .wm-ledger-price,
+.wm-value-card-row.is-uncounted .wm-ledger-title {
+  color: #94a3b8;
+}
+
+.wm-value-tag-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(40px, 1fr) 190px 84px;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  color: #e2e8f0;
+}
+
+.wm-value-tag-row small {
+  color: #94a3b8;
+  font-size: 11px;
+}
+
+.wm-value-tag-row strong {
+  font-size: 13px;
+  text-align: right;
+  white-space: nowrap;
+}
+
 @media (max-width: 520px) {
   .wm-value-row {
     grid-template-columns: 24px minmax(30px, 1fr) 36px 84px;
@@ -709,6 +852,52 @@ a.wm-ledger-title:hover {
 
   .wm-value-cards {
     display: none;
+  }
+
+  /* Trop hauts pour rester fixés : la liste n'aurait plus de place. */
+  .wm-value-tools {
+    position: static;
+  }
+
+  .wm-value-tools > .wm-ledger-search {
+    order: -1;
+  }
+
+  .wm-value-tools > .wm-tool-button {
+    grid-column: 1 / -1;
+  }
+
+  /* Le titre prend toute la ligne, les chiffres passent dessous. */
+  .wm-value-card-row {
+    grid-template-columns: 28px 62px minmax(96px, 1fr) minmax(0, 1fr) 20px;
+    grid-template-areas:
+      "rarity title title title refresh"
+      "rarity trend price value value";
+    gap: 4px 8px;
+  }
+
+  .wm-value-card-row > .wm-pack-recap-rarity { grid-area: rarity; }
+  .wm-value-card-row > .wm-value-card { grid-area: title; }
+  .wm-value-card-row > .wm-value-trend { grid-area: trend; align-items: flex-start; }
+  .wm-value-card-row > .wm-value-trend + .wm-ledger-price { grid-area: price; }
+  .wm-value-card-row > .wm-ledger-price + .wm-ledger-price { grid-area: value; }
+  .wm-value-card-row > .wm-value-refresh { grid-area: refresh; }
+
+  .wm-value-heading {
+    display: none;
+  }
+
+  .wm-value-tag-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 10px;
+  }
+
+  .wm-value-tag-row .wm-value-bar {
+    display: none;
+  }
+
+  .wm-value-tag-row small {
+    grid-row: 2;
   }
 }
 

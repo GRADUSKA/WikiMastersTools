@@ -17,6 +17,19 @@
         return `/global-collection${HASH_PREFIX}${encodeURIComponent(title)}`;
       }
 
+      // Titre cliquable vers la fiche de la carte, ou null si l'option est désactivée.
+      function titleLink(title, className) {
+        if (!runtime.settings.isEnabled(SETTING_KEY)) return null;
+        const link = document.createElement('a');
+        link.className = className;
+        link.textContent = title;
+        link.href = wishUrl(title);
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.title = 'Ouvrir la fiche de la carte dans « Toutes les cartes »';
+        return link;
+      }
+
       function renderProfileButtons() {
         for (const card of document.querySelectorAll('main div[class*="glow-"][class*="cursor-pointer"]')) {
           const title = normalizeTitle(card.querySelector('h3')?.textContent);
@@ -78,7 +91,7 @@
         }
       }
 
-      return { render, wishUrl };
+      return { render, titleLink };
     }
   };
 })();
