@@ -163,6 +163,50 @@ test('sans clic, aucun prix n’est demandé au site', () => {
   assert.equal(h.loader.isPending('a'), false);
 });
 
+test('« Valeurs » charge les prix d’une catégorie à la suite, 100 au plus par clic, et s’arrête sur demande', async () => {
+  const document = documentFixture();
+  const h = priceHarness({ document, localStorage: storageFixture() });
+  const requests = [];
+  h.window.addEventListener('wm-average-request', e => requests.push(e.detail));
+  const list = cards(Array.from({length:130}, (_, n) => `c${n}`));
+  const todo = () => list.filter(c => !h.runtime.priceLoader.isPending(c.id) && !h.runtime.priceLoader.isFresh(h.core.cacheMemory.get(c.id)));
+  const control = h.runtime.priceUi.createValuesControl(todo);
+  control.refresh();
+  const [button, status] = control.root.children;
+  assert.equal(button.textContent, 'Valeurs');
+  assert.match(status.textContent, /^130 prix à charger ou actualiser \(100 par clic\)$/);
+  // Rien ne part sans clic, puis une seule requête à la fois, espacée de 4 s.
+  assert.equal(requests.length, 0);
+  button.click();
+  assert.equal(requests.length, 1);
+  assert.equal(list.filter(c => h.runtime.priceLoader.isPending(c.id)).length, 100);
+  answer(h, requests[0]);
+  await h.advance(3999); assert.equal(requests.length, 1);
+  await h.advance(1); assert.equal(requests.length, 2);
+  control.refresh();
+  assert.match(status.textContent, /1 sur 100 • environ 7 min/);
+
+  button.click();
+  assert.equal(list.filter(c => h.runtime.priceLoader.isPending(c.id)).length, 1);
+  answer(h, requests[1]);
+  await h.advance(60000);
+  assert.equal(requests.length, 2);
+  control.refresh();
+  assert.equal(button.textContent, 'Valeurs');
+  assert.match(status.textContent, /^128 prix/);
+});
+
+test('trois échecs de suite arrêtent le reste de la file', async () => {
+  const h = loaderHarness();
+  h.loader.loadCacheForCards(cards(['a','b','c','d','e']), {manual:true});
+  for (let n = 0; n < 3; n++) {
+    h.send('wm-average-response', {...h.requests[n], ok:false, error:'HTTP 500'});
+    await h.advance(4000);
+  }
+  assert.equal(h.requests.length, 3);
+  assert.equal(h.loader.isPending('d'), false);
+});
+
 test('un prix connu reste affiché quel que soit son âge, sans être redemandé', async () => {
   const store = new Map([['wm_avg_v4_a', JSON.stringify({ok:true,fetchedAt:Date.parse('2026-01-01T00:00:00Z'),averages:{C:7}})]]);
   const h = loaderHarness({ localStorage: {
@@ -487,6 +531,21 @@ test('le nombre de ventes sur 30 jours accompagne le prix, pour repérer une ven
     C:{recent:0,last:'2026-07-06'},
     R:{recent:7,last:'2026-09-28'}
   }));
+  assert.equal(JSON.stringify(h.results[0].weekly.R),JSON.stringify([['2026-08-31',50,9],['2026-09-07',60,4],['2026-09-28',70,3]]));
+});
+
+test('l’historique que le site charge lui-même est reconnu à son adresse', () => {
+  const h = harness(['bridge/prices.js']);
+  const prices = h.window.__wmBridgeFeatures.bridgePrices.create({core:{originalFetch() {}}});
+  const seen = [];
+  h.window.addEventListener('wm-average-prices-seen', e => seen.push(e.detail));
+  assert.equal(prices.priceHistoryCardId('/api/marketplace/cards/a-1/price-history?x=1'), 'a-1');
+  assert.equal(prices.priceHistoryCardId('/api/marketplace/a-1'), null);
+  assert.equal(prices.priceHistoryCardId(undefined), null);
+  prices.emitSeenPrices('a-1', {by_rarity:{R:{weekly:[{start:'2026-09-28',avg:70,count:3}]}}});
+  prices.emitSeenPrices('a-1', {erreur:true});
+  assert.equal(seen.length, 1);
+  assert.equal(`${seen[0].id}:${seen[0].averages.R}`, 'a-1:70');
 });
 
 test('une réponse de format inconnu échoue en une seule requête au lieu de cacher une réponse vide', async () => {
@@ -690,25 +749,28 @@ test('la désactivation automatique arrête le lot et garde son récap sans doub
   assert.equal(h.requests.length,1);
 });
 
-test('la valeur estimée de Plus chères ne compte pas les cartes sans vente sur 30 jours', () => {
+test('la valeur estimée d’une catégorie ne compte pas les cartes sans vente sur 30 jours', () => {
   const document=documentFixture();
   const fresh=harness(['features/core.js','features/price-ui.js','features/ranking.js'], {document,localStorage:storageFixture(),sessionStorage:storageFixture()});
   const registry=fresh.window.__wmAverageFeatures, core=registry.core.create();
   const runtime={core,settings:{isEnabled:() => true},priceLoader:{loadCacheForCards() {},isPending:() => false,isFresh:() => true},modalUi:{showInfoModal() {}}};
   runtime.priceUi=registry.priceUi.create(runtime);
   const ranking=registry.ranking.create(runtime);
-  const box=ranking.createCollectionValue([
+  const rows=[
     {id:'a', rarity:'R', average:100, count:2, sales:{recent:3}},
     {id:'b', rarity:'C', average:1000, count:1, sales:{recent:0}},
     {id:'c', rarity:'R', average:50, count:1},
     {id:'d', rarity:'C', average:Number.NaN, count:1}
-  ], {knownCards:4});
-  const text=box.textContent.replace(/\s/g,' ');
-  assert.match(text, /^Valeur estimée : 250 W/);
-  assert.match(text, /R 250/);
-  assert.doesNotMatch(text, /C 1 000/);
-  assert.match(text, /1 carte sans prix/);
-  assert.match(text, /1 carte sans vente \/ 30 j non comptée \(1 000 W\)/);
+  ];
+  const {byRarity, ...estimate}=ranking.estimateValue(rows);
+  assert.equal(JSON.stringify(estimate), JSON.stringify({total:250, counted:2, copies:3, unpriced:1, unsold:1, unsoldValue:1000}));
+  assert.equal(JSON.stringify([...byRarity]), JSON.stringify([['R',{cards:2, value:250}]]));
+
+  const text=ranking.createValuePanel(rows, {label:'Doublons'}).textContent.replace(/\s/g,' ');
+  assert.match(text, /^Doublons250 W2 cartes comptées • 3 exemplaires/);
+  assert.match(text, /Sans vente \/ 30 j1 cartenon comptée \(1 000 W à leur dernier prix\)/);
+  assert.match(text, /Sans prix1 cartenon comptée/);
+  assert.match(text, /R100 %2 cartes250 W$/);
 });
 
 test('le récap natif évite de recréer le DOM quand les prix n’ont pas changé', () => {
@@ -1118,15 +1180,40 @@ test('les filtres, le tri, le résumé et l’export du bilan', () => {
   assert.equal(`${summary.resold}:${summary.resaleMargin}`, '1:150');
   assert.equal(summary.byRarity.map(r => `${r.rarity}:${r.bought}/${r.spent}:${r.sold}/${r.earned}`).join(), 'L:1/1000:0/0,R:1/100:1/250,C:0/0:1/30');
 
-  const deals = new Map([['buy:b1', {average:125, gap:-0.2}]]);
+  const deals = new Map([['buy:b1', {average:125, gap:-0.2, then:{average:125}, now:90}]]);
   const csv = toCsv(sortEntries(entries, 'date-asc', margins), margins, deals);
   const lines = csv.slice(1).split('\r\n');
   assert.equal(csv[0], '﻿');
-  assert.equal(lines[0], 'Date;Type;Rareté;Carte;Montant (W);Plus-value (W);Prix moyen actuel (W);Écart avec la moyenne (%);Enchère');
-  assert.equal(lines[1], '2026-10-01T10:00:00.000Z;Achat;R;Élan;-100;;125;-20;b1');
-  assert.equal(lines[2], '2026-10-03T10:00:00.000Z;Vente;R;Élan;250;150;;;s1');
-  assert.equal(lines[3], "2026-10-04T10:00:00.000Z;Achat;L;'=SOMME(A1);-1000;;;;b2");
-  assert.equal(lines[4], '2026-10-05T10:00:00.000Z;Vente;C;"Pomme; ""golden""";30;;;;s2');
+  assert.equal(lines[0], 'Date;Type;Rareté;Carte;Montant (W);Plus-value (W);Prix moyen du moment (W);Prix moyen actuel (W);Écart avec la moyenne (%);Enchère');
+  assert.equal(lines[1], '2026-10-01T10:00:00.000Z;Achat;R;Élan;-100;;125;90;-20;b1');
+  assert.equal(lines[2], '2026-10-03T10:00:00.000Z;Vente;R;Élan;250;150;;;;s1');
+  assert.equal(lines[3], "2026-10-04T10:00:00.000Z;Achat;L;'=SOMME(A1);-1000;;;;;b2");
+  assert.equal(lines[4], '2026-10-05T10:00:00.000Z;Vente;C;"Pomme; ""golden""";30;;;;;s2');
+});
+
+test('le prix moyen du moment vient de la semaine de la transaction, pas du prix actuel', () => {
+  const {averageAt, compareDeal} = ledgerApi();
+  const weeks = [['2026-11-30',1019,5],['2026-12-07',1232,3],['2026-12-14',745,8],['2026-12-21',771,1]];
+  const at = (iso) => averageAt(weeks, iso)?.week;
+  assert.equal(at('2026-12-07T00:00:00.000Z'), '2026-12-07');
+  assert.equal(at('2026-12-13T23:59:59.000Z'), '2026-12-07');
+  assert.equal(at('2026-12-14T00:00:00.000Z'), '2026-12-14');
+  // Seule vente de sa semaine (la transaction elle-même) : la semaine d'avant sert de repère.
+  assert.equal(at('2026-12-22T10:00:00.000Z'), '2026-12-14');
+  // Semaine sans vente connue : la dernière qui en avait ; avant le premier relevé, rien.
+  assert.equal(at('2026-12-30T10:00:00.000Z'), '2026-12-21');
+  assert.equal(at('2026-11-01T10:00:00.000Z'), undefined);
+  assert.equal(averageAt([['2026-12-21',771,1]], '2026-12-22T10:00:00.000Z').count, 1);
+  assert.equal(averageAt(undefined, '2026-12-22T10:00:00.000Z'), null);
+
+  const bought = ledgerEntry('b1','buy',1000,'2026-12-10T10:00:00.000Z','c1','L');
+  // Bonne affaire ce jour-là (1 232), même si la carte vaut moins aujourd'hui.
+  const deal = compareDeal(bought, {weekly:{L:weeks}, sales:{L:{recent:17}}}, 771);
+  assert.equal(`${deal.verdict}:${deal.average}:${deal.now}:${deal.gain}:${deal.thin}`, 'good:1232:771:232:false');
+  // Sans historique : comparé au prix actuel, en le disant (then absent).
+  const current = compareDeal(bought, {sales:{L:{recent:1}}}, 771);
+  assert.equal(`${current.verdict}:${current.average}:${current.then}:${current.thin}`, 'bad:771:null:true');
+  assert.equal(compareDeal(bought, {}, null), null);
 });
 
 test('chaque achat ou vente est comparé au prix moyen : bonne affaire, mauvaise ou prix du marché', () => {
@@ -1601,7 +1688,9 @@ const sameCards = (actual, expected) => assert.equal(
   JSON.stringify(expected.map(card => Object.fromEntries(Object.entries(card).sort())))
 );
 
-// Juste ce que core.js utilise d'IndexedDB : open, transaction (abort compris), get, put, delete.
+const IDBKeyRange = { bound: (lower, upper) => ({ includes: key => key >= lower && key <= upper }) };
+
+// Juste ce que core.js utilise d'IndexedDB : open, transaction (abort compris), get, getAll, put, delete.
 function fakeIndexedDB(entries = []) {
   const data = new Map(entries);
   const later = fn => Promise.resolve().then(fn);
@@ -1612,10 +1701,13 @@ function fakeIndexedDB(entries = []) {
       later(() => { request.onsuccess?.(); later(() => { if (!tx.aborted) tx.oncomplete(); }); });
       return request;
     };
+    const inRange = range => [...data.keys()].filter(key => range.includes(key)).sort();
     tx.objectStore = () => ({
+      getAll: range => done({ result: inRange(range).map(key => structuredClone(data.get(key))) }),
+      getAllKeys: range => done({ result: inRange(range) }),
       get: key => done({ result: structuredClone(data.get(key)) }),
       put: (value, key) => done(data.set(key, structuredClone(value)) && {}),
-      delete: key => done(data.delete(key) && {})
+      delete: key => done((key?.includes && typeof key !== 'string' ? inRange(key).forEach(k => data.delete(k)) : data.delete(key)) || {})
     });
     return tx;
   }};
@@ -1675,6 +1767,55 @@ test('sans IndexedDB, la collection reste utilisable et sa copie localStorage n�
 
   assert.equal(store.has('wm_all_collection_v1'), true);
   sameCards(h.core.storageGet('wm_all_collection_v1').wm_all_collection_v1.cards, fullCards);
+});
+
+test('les prix de localStorage passent dans IndexedDB sans en perdre, et sont relus au rechargement', async () => {
+  const price = (average, fetchedAt = 1000) => ({ok:true, fetchedAt, averages:{C:average}});
+  const { store, localStorage } = memoryStorage([
+    ['wm_avg_v4_a', JSON.stringify(price(7))],
+    ['wm_avg_v4_b', JSON.stringify(price(8, 500))],
+    ['wm_avg_v4_ko', JSON.stringify({ok:false, fetchedAt:1000, averages:{}})],
+    ['wm_families_v1', '[]']
+  ]);
+  // « b » est déjà dans IndexedDB avec un prix plus récent : il n'est pas remplacé.
+  const { data, indexedDB } = fakeIndexedDB([['wm_avg_v4_b', price(9, 2000)]]);
+  const h = priceHarness({ localStorage, indexedDB, IDBKeyRange });
+  // Lisible tout de suite, avant même la fin de la copie.
+  assert.equal(h.core.storageGet('wm_avg_v4_a').wm_avg_v4_a.averages.C, 7);
+  await h.core.pricesReady;
+  await flush();
+  assert.deepEqual([...store.keys()], ['wm_families_v1']);
+  assert.equal(data.get('wm_avg_v4_a').averages.C, 7);
+  assert.equal(data.get('wm_avg_v4_b').averages.C, 9);
+
+  h.core.storageSet({wm_avg_v4_c: price(3)});
+  await flush();
+  assert.equal(store.has('wm_avg_v4_c'), false);
+  const reloaded = priceHarness({ localStorage, indexedDB, IDBKeyRange });
+  await reloaded.core.pricesReady;
+  assert.equal(['a','b','c'].map(id => reloaded.core.storageGet(`wm_avg_v4_${id}`)[`wm_avg_v4_${id}`].averages.C).join(), '7,9,3');
+
+  await reloaded.core.clearCaches().done;
+  assert.equal([...data.keys()].filter(key => key.startsWith('wm_avg_v4_')).length, 0);
+  assert.equal(reloaded.core.storageGet('wm_avg_v4_a').wm_avg_v4_a, undefined);
+});
+
+test('sans IndexedDB, les prix restent dans localStorage', async () => {
+  const { store, localStorage } = memoryStorage([['wm_avg_v4_a', JSON.stringify({ok:true, fetchedAt:1, averages:{C:7}})]]);
+  const h = priceHarness({ localStorage });
+  await h.core.pricesReady;
+  h.core.storageSet({wm_avg_v4_b:{ok:true, fetchedAt:1, averages:{C:8}}});
+  await flush();
+  assert.deepEqual([...store.keys()].sort(), ['wm_avg_v4_a','wm_avg_v4_b']);
+});
+
+test('l’historique d’un prix garde les semaines que le site ne donne plus, et se lit aussi au passage', () => {
+  const h = priceHarness();
+  h.core.cacheMemory.set('a', {ok:true, fetchedAt:1, averages:{R:5}, weekly:{R:[['2026-01-05',5,2],['2026-09-28',6,1]]}});
+  h.send('wm-average-prices-seen', {id:'a', ok:true, averages:{R:9}, sales:{R:{recent:4,last:'2026-10-05'}}, weekly:{R:[['2026-09-28',7,3],['2026-10-05',9,1]]}});
+  const entry = h.core.cacheMemory.get('a');
+  assert.equal(entry.averages.R, 9);
+  assert.equal(JSON.stringify(entry.weekly.R), JSON.stringify([['2026-01-05',5,2],['2026-09-28',7,3],['2026-10-05',9,1]]));
 });
 
 test('vider le cache efface aussi la collection d’IndexedDB', async () => {

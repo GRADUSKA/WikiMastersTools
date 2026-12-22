@@ -127,6 +127,16 @@
             });
           });
           bar.append(rankingButton);
+
+          const valueButton = document.createElement('button');
+          valueButton.type = 'button';
+          valueButton.className = 'wm-tool-button';
+          valueButton.textContent = 'Estimation';
+          valueButton.title = 'Valeur estimée de ta collection, par étiquette, rareté, favoris ou doublons';
+          valueButton.addEventListener('click', () => {
+            runtime.ranking.openRankingModal({ valueMode: true }).catch((error) => reportError('estimation', error));
+          });
+          bar.append(valueButton);
         }
 
         header.insertAdjacentElement('afterend', bar);

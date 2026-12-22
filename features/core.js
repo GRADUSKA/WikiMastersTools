@@ -188,7 +188,12 @@
       let collectionWrites = 0;
       // Les autres onglets relisent IndexedDB : envoyer les ~5 Mo dans le message en faisait une copie de plus.
       // Une écriture locale faite pendant cette relecture est plus récente : elle n'est pas écrasée.
-      if (collectionChannel) collectionChannel.onmessage = () => {
+      if (collectionChannel) collectionChannel.onmessage = (event) => {
+        // Un prix chargé dans un autre onglet arrive avec sa valeur : rien à relire.
+        if (event?.data?.priceKey) {
+          priceMemory.set(event.data.priceKey, event.data.entry);
+          return;
+        }
         const writes = collectionWrites;
         collectionStore('readonly', (store) => store.get(ALL_COLLECTION_KEY))
           .then((entry) => { if (writes === collectionWrites) collectionMemory = entry; })
@@ -271,13 +276,80 @@
         }
       })();
 
+      // Les prix (~22 000 cartes, 5,6 Mo) remplissaient à leur tour localStorage : ils vivent aussi dans
+      // IndexedDB, une clé par carte, avec une copie en mémoire pour que storageGet reste synchrone.
+      const priceMemory = new Map();
+      const isPriceKey = (key) => key.startsWith(CACHE_PREFIX);
+      const priceRange = () => IDBKeyRange.bound(CACHE_PREFIX, `${CACHE_PREFIX}\uffff`);
+
+      function savePrice(key, entry) {
+        priceMemory.set(key, entry);
+        // Un échec n'est valable que quelques minutes : inutile de l'enregistrer.
+        if (!entry?.ok) return;
+        collectionStore('readwrite', (store) => store.put(entry, key))
+          .then(() => collectionChannel?.postMessage({ priceKey: key, entry }))
+          .catch(() => writeLocalValue(key, entry));
+      }
+
+      // localStorage n'est vidé qu'une fois la copie dans IndexedDB terminée.
+      async function movePrices(moved, legacyKeys) {
+        if (moved.length) {
+          await collectionStore('readwrite', (store) => {
+            let request;
+            for (const [key, entry] of moved) request = store.put(entry, key);
+            return request;
+          });
+        }
+        legacyKeys.forEach((key) => localStorage.removeItem(key));
+      }
+
+      const pricesReady = (async () => {
+        try {
+          const range = priceRange();
+          let entries;
+          const keys = await collectionStore('readonly', (store) => {
+            entries = store.getAll(range);
+            return store.getAllKeys(range);
+          });
+          // Un prix chargé pendant cette lecture est plus récent : il n'est pas écrasé.
+          keys.forEach((key, index) => {
+            if (!priceMemory.has(key)) priceMemory.set(key, entries.result[index]);
+          });
+
+          const legacyKeys = [];
+          for (let index = 0; index < localStorage.length; index += 1) {
+            const key = localStorage.key(index);
+            if (key && isPriceKey(key)) legacyKeys.push(key);
+          }
+          const moved = [];
+          for (const key of legacyKeys) {
+            const entry = readLocalValue(key);
+            if (!entry?.ok || priceMemory.get(key)?.fetchedAt >= entry.fetchedAt) continue;
+            priceMemory.set(key, entry);
+            moved.push([key, entry]);
+          }
+          if (legacyKeys.length) {
+            movePrices(moved, legacyKeys)
+              .catch((error) => console.warn('[WM Average] prix gardés dans localStorage', error));
+          }
+        } catch (error) {
+          console.warn('[WM Average] prix d’IndexedDB illisibles', error);
+        }
+      })();
+
+      function readPrice(key) {
+        return priceMemory.get(key) ?? readLocalValue(key);
+      }
+
       function storageGet(keys) {
         const list = Array.isArray(keys) ? keys : [keys];
         const result = {};
 
         for (const key of list) {
           // Copie : les appelants modifient l'objet lu avant de le réenregistrer.
-          const value = key === ALL_COLLECTION_KEY ? structuredClone(collectionMemory) : readLocalValue(key);
+          const value = key === ALL_COLLECTION_KEY
+            ? structuredClone(collectionMemory)
+            : (isPriceKey(key) ? readPrice(key) : readLocalValue(key));
           if (value !== undefined) result[key] = value;
         }
 
@@ -292,6 +364,10 @@
       // L'objet enregistré devient la copie en mémoire : l'appelant ne doit plus le modifier.
       function storageSet(values) {
         for (const [key, value] of Object.entries(values || {})) {
+          if (isPriceKey(key)) {
+            savePrice(key, value);
+            continue;
+          }
           if (key !== ALL_COLLECTION_KEY) {
             writeLocalValue(key, value);
             continue;
@@ -375,10 +451,17 @@
 
         doomed.forEach((key) => localStorage.removeItem(key));
         cacheMemory.clear();
-        saveCollection(undefined).catch((error) => console.warn('[WM Average] collection non effacée', error));
+        priceMemory.clear();
+        const done = Promise.all([
+          saveCollection(undefined).catch((error) => console.warn('[WM Average] collection non effacée', error)),
+          (async () => {
+            const range = priceRange();
+            await collectionStore('readwrite', (store) => store.delete(range));
+          })().catch((error) => console.warn('[WM Average] prix non effacés', error))
+        ]);
 
         // localStorage compte 2 octets par caractère.
-        return { removed: doomed.length, kilobytes: Math.round(characters * 2 / 1024) };
+        return { removed: doomed.length, kilobytes: Math.round(characters * 2 / 1024), done };
       }
 
       function isContextInvalidatedError(error) {
@@ -650,7 +733,7 @@
         isCollectionPage, isMarketplaceDetailPage, isMarketplacePage, isPullsPage,
         isTradesPage, isGlobalCollectionPage, isGuildPage, isLastPullCardVisible, normalizeTitle,
         cacheKey, readLocalValue, writeLocalValue, toStoredCard, storageGet, storageSet, collectionReady, readCollection,
-        isCacheEntryValid, cleanupPriceCacheOnceDaily, clearCaches, PRICE_PACE_KEY, PRICE_BLOCK_KEY,
+        pricesReady, isCacheEntryValid, cleanupPriceCacheOnceDaily, clearCaches, PRICE_PACE_KEY, PRICE_BLOCK_KEY,
         isContextInvalidatedError,
         reportError, mergeTags, registerCards, preserveOwnedMeta, isGifImage,
         wait, waitFor, siteSearchInput, setSiteSearch, readStored, updateStored

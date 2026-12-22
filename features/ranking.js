@@ -5,7 +5,7 @@
     create(runtime) {
       const {
         ALL_COLLECTION_KEY, cardMetaById, cacheMemory, cacheKey,
-        storageGet, storageSet, collectionReady, readCollection, mergeTags,
+        storageGet, storageSet, collectionReady, pricesReady, readCollection, mergeTags,
         readLocalValue, writeLocalValue, RARITIES, isGifImage
       } = runtime.core;
       // Illustration du site uniquement : celle que tous les joueurs voient.
@@ -18,6 +18,8 @@
       const pendingBridgeRequests = new Map();
       // Cases de prix affichées dans le classement ouvert, redessinées quand un prix arrive.
       const priceCells = new Map();
+      // Appelé à chaque prix reçu tant qu'une fenêtre est ouverte, pour recalculer sa valeur.
+      let openModalPrice = null;
       // En dessous, le prix repose sur trop peu de ventes pour classer la carte.
       const MIN_RECENT_SALES = 2;
 
@@ -30,6 +32,7 @@
 
       function onPriceUpdated(id) {
         for (const paint of priceCells.get(id) || []) paint();
+        openModalPrice?.(id);
       }
 
       // Requête au bridge résolue par l'événement de réponse portant le même requestId.
@@ -76,6 +79,7 @@
         const minutes = Math.max(1, Math.round((Date.now() - timestamp) / 60000));
         if (minutes < 60) return `${minutes} min`;
         const hours = Math.floor(minutes / 60);
+        if (hours >= 48) return `${Math.floor(hours / 24)} jours`;
         const remaining = minutes % 60;
         return remaining ? `${hours} h ${remaining} min` : `${hours} h`;
       }
@@ -137,14 +141,15 @@
       // Un double clic ne doit pas empiler deux classements : on pourrait vendre deux fois la même carte.
       let rankingOpening = null;
 
-      function openRankingModal() {
+      // valueMode : mêmes cartes et mêmes filtres, mais la fenêtre montre leur valeur au lieu du classement.
+      function openRankingModal({ valueMode = false } = {}) {
         if (document.querySelector('.wm-ranking-overlay')) return Promise.resolve();
-        rankingOpening ||= buildRankingModal().finally(() => { rankingOpening = null; });
+        rankingOpening ||= buildRankingModal(valueMode).finally(() => { rankingOpening = null; });
         return rankingOpening;
       }
 
-      async function buildRankingModal() {
-        await collectionReady;
+      async function buildRankingModal(valueMode) {
+        await Promise.all([collectionReady, pricesReady]);
         const collectionEntry = readCollection();
         const storedCards = Array.isArray(collectionEntry?.cards) ? collectionEntry.cards : [];
 
@@ -235,11 +240,10 @@
           rows,
           collectionEntry?.fetchedAt || 0,
           {
+            valueMode,
             incomplete: !isComplete,
-            unpricedRows,
-            allUnpricedRows,
-            knownCards: candidates.length,
-            cachedCards: rows.length
+            unpricedRows: valueMode ? allUnpricedRows : unpricedRows,
+            allUnpricedRows
           }
         );
       }
@@ -267,70 +271,107 @@
         return day ? Number(history[day]) : null;
       }
 
-      function createCollectionValue(rows, status) {
-        let total = 0;
-        let priced = 0;
-        let unsold = 0;
-        let unsoldValue = 0;
-        const byRarity = new Map();
+      // Prix moyen × exemplaires possédés, pour les cartes données : la catégorie choisie dans les filtres.
+      function estimateValue(rows) {
+        const estimate = { total: 0, counted: 0, copies: 0, unpriced: 0, unsold: 0, unsoldValue: 0, byRarity: new Map() };
 
         for (const row of rows) {
-          if (!Number.isFinite(row.average)) continue;
-          const value = row.average * (Number(row.count) || 1);
-          priced += 1;
-          // Personne ne l'a achetée en 30 jours : son vieux prix ne dit pas ce qu'elle vaut.
-          if (row.sales && !(Number(row.sales.recent) > 0)) {
-            unsold += 1;
-            unsoldValue += value;
+          if (!Number.isFinite(row.average)) {
+            estimate.unpriced += 1;
             continue;
           }
-          total += value;
-          byRarity.set(row.rarity, (byRarity.get(row.rarity) || 0) + value);
+          const copies = Number(row.count) || 1;
+          const value = row.average * copies;
+          // Personne ne l'a achetée en 30 jours : son vieux prix ne dit pas ce qu'elle vaut.
+          if (row.sales && !(Number(row.sales.recent) > 0)) {
+            estimate.unsold += 1;
+            estimate.unsoldValue += value;
+            continue;
+          }
+          estimate.total += value;
+          estimate.counted += 1;
+          estimate.copies += copies;
+          const rarity = row.rarity || null;
+          const group = estimate.byRarity.get(rarity) || { cards: 0, value: 0 };
+          group.cards += 1;
+          group.value += value;
+          estimate.byRarity.set(rarity, group);
         }
 
-        const weekAgo = collectionValueWeekAgo();
-        const allPriced = !status.incomplete && priced === (Number(status.knownCards) || 0);
-        if (allPriced) recordCollectionValue(total);
+        return estimate;
+      }
 
-        const box = document.createElement('div');
-        box.className = 'wm-ranking-value';
-        box.title = 'Prix moyen des ventes × exemplaires possédés, pour les cartes dont le prix est chargé, ' +
-          'sans celles qui n’ont eu aucune vente en 30 jours';
-
-        const totalEl = document.createElement('strong');
-        totalEl.textContent = `Valeur estimée : ${formatAverage(Math.round(total))} W`;
-        box.append(totalEl);
-
-        const addPart = (text, className = '') => {
-          const part = document.createElement('span');
-          part.textContent = text;
-          if (className) part.className = className;
-          box.append(part);
+      // whole : toute la collection, sans filtre ; seule sa valeur est suivie de semaine en semaine.
+      function createValuePanel(rows, { label = 'Toute la collection', whole = false } = {}) {
+        const estimate = estimateValue(rows);
+        const el = (tag, className, text) => {
+          const node = document.createElement(tag);
+          if (className) node.className = className;
+          if (text != null) node.textContent = text;
+          return node;
         };
+        const watts = (value) => `${formatAverage(Math.round(value))} W`;
+        const cards = (count) => `${formatAverage(count)} carte${count > 1 ? 's' : ''}`;
 
-        const rarityParts = RARITIES
-          .filter((rarity) => byRarity.has(rarity))
-          .map((rarity) => `${rarity} ${formatAverage(Math.round(byRarity.get(rarity)))}`);
-        if (rarityParts.length) addPart(rarityParts.join(' · '));
-
-        const unpriced = Math.max(0, (Number(status.knownCards) || 0) - priced);
-        if (unpriced) addPart(`${formatAverage(unpriced)} carte${unpriced > 1 ? 's' : ''} sans prix`);
-        if (unsold) {
-          addPart(`${formatAverage(unsold)} carte${unsold > 1 ? 's' : ''} sans vente / 30 j non comptée${unsold > 1 ? 's' : ''} ` +
-            `(${formatAverage(Math.round(unsoldValue))} W)`);
+        const panel = el('div', 'wm-value-panel');
+        const hero = el('div', 'wm-value-hero');
+        hero.append(
+          el('span', 'wm-value-label', label),
+          el('strong', null, watts(estimate.total)),
+          el('span', 'wm-value-detail', `${cards(estimate.counted)} comptée${estimate.counted > 1 ? 's' : ''} • ` +
+            `${formatAverage(estimate.copies)} exemplaire${estimate.copies > 1 ? 's' : ''}`)
+        );
+        if (whole && !estimate.unpriced) {
+          const weekAgo = collectionValueWeekAgo();
+          recordCollectionValue(estimate.total);
+          if (weekAgo > 0) {
+            const change = (estimate.total - weekAgo) / weekAgo * 100;
+            hero.append(el('span', `wm-value-change ${change >= 0 ? 'is-up' : 'is-down'}`,
+              `${change > 0 ? '+' : ''}${change.toFixed(1).replace('.', ',')} % sur 7 jours`));
+          }
         }
 
-        if (weekAgo > 0 && allPriced) {
-          const change = (total - weekAgo) / weekAgo * 100;
-          const sign = change > 0 ? '+' : '';
-          addPart(`${sign}${change.toFixed(1).replace('.', ',')} % sur 7 jours`, change >= 0 ? 'is-up' : 'is-down');
-        }
+        const stats = el('div', 'wm-ledger-stats');
+        const addStat = (name, value, detail) => {
+          const box = el('div', 'wm-ledger-stat');
+          box.append(el('span', 'wm-ledger-stat-label', name), el('strong', null, value), el('small', null, detail));
+          stats.append(box);
+        };
+        addStat('Valeur moyenne', estimate.copies ? watts(estimate.total / estimate.copies) : '—', 'par exemplaire');
+        addStat('Sans vente / 30 j', cards(estimate.unsold), estimate.unsold
+          ? `non comptée${estimate.unsold > 1 ? 's' : ''} (${watts(estimate.unsoldValue)} à leur dernier prix)`
+          : 'toutes les cartes au prix connu comptent');
+        addStat('Sans prix', cards(estimate.unpriced), estimate.unpriced
+          ? `non comptée${estimate.unpriced > 1 ? 's' : ''} : prix jamais chargé ou aucune vente`
+          : 'tous les prix sont connus');
+        panel.append(hero, stats);
 
-        return box;
+        const rarities = el('div', 'wm-value-rarities');
+        for (const rarity of [...RARITIES, null]) {
+          const group = estimate.byRarity.get(rarity);
+          if (!group) continue;
+          const share = estimate.total > 0 ? group.value / estimate.total * 100 : 0;
+          const bar = el('progress', 'wm-value-bar');
+          bar.max = 100;
+          bar.value = share;
+          bar.setAttribute('aria-label', `Part de la rareté ${rarity || 'inconnue'}`);
+          const row = el('div', 'wm-value-row');
+          row.append(
+            el('span', 'wm-pack-recap-rarity', rarity || '—'),
+            bar,
+            el('span', 'wm-value-share', `${share > 0 && share < 1 ? '< 1' : Math.round(share)} %`),
+            el('span', 'wm-value-cards', cards(group.cards)),
+            el('strong', null, watts(group.value))
+          );
+          rarities.append(row);
+        }
+        panel.append(rarities);
+        return panel;
       }
 
       function renderRankingModal(rows, collectionFetchedAt, status = {}) {
-        const salesEnabled = runtime.settings.isEnabled('rankingSales');
+        const valueMode = status.valueMode === true;
+        const salesEnabled = !valueMode && runtime.settings.isEnabled('rankingSales');
         const overlay = document.createElement('div');
         overlay.className = 'wm-modal-overlay wm-ranking-overlay';
 
@@ -342,11 +383,13 @@
 
         const headingWrap = document.createElement('div');
         const title = document.createElement('h2');
-        title.textContent = 'Cartes les plus chères';
+        title.textContent = valueMode ? 'Valeur estimée' : 'Cartes les plus chères';
 
         const subtitle = document.createElement('p');
         const pricedCount = rows.filter((row) => Number.isFinite(row.average)).length;
-        subtitle.textContent = `${rows.length} cartes du cache • ${pricedCount} avec un prix moyen${collectionFetchedAt ? ` • données collection il y a ${humanElapsed(collectionFetchedAt)}` : ''}`;
+        subtitle.textContent = `${valueMode
+          ? 'Prix moyen des ventes × exemplaires possédés'
+          : `${rows.length} cartes du cache • ${pricedCount} avec un prix moyen`}${collectionFetchedAt ? ` • données collection il y a ${humanElapsed(collectionFetchedAt)}` : ''}`;
 
         headingWrap.append(title, subtitle);
 
@@ -359,7 +402,7 @@
         header.append(headingWrap, closeButton);
 
         let cacheNotice = null;
-        if (status.incomplete) {
+        if (status.incomplete && !valueMode) {
           cacheNotice = document.createElement('div');
           cacheNotice.className = 'wm-ranking-cache-notice';
 
@@ -546,12 +589,13 @@
               return option;
             });
 
-          tagSelect.replaceChildren(allTagsOption, untaggedOption, gifOption, unpricedOption, ...options);
+          // Des cartes sans prix n'ont pas de valeur à estimer.
+          tagSelect.replaceChildren(allTagsOption, untaggedOption, gifOption, ...(valueMode ? [] : [unpricedOption]), ...options);
           tagSelect.value = knownTags.has(selected) || isLocalFilter(selected) ? selected : '';
         };
 
         fillTagOptions();
-        tagSelect.value = UNTAGGED_KEY;
+        tagSelect.value = valueMode ? '' : UNTAGGED_KEY;
 
         const raritySelect = document.createElement('select');
         raritySelect.className = 'wm-ranking-filter-tag';
@@ -623,6 +667,61 @@
           refreshSaleButtons();
         };
 
+        const priceEntry = (row) => cacheMemory.get(row.id) || storageGet([cacheKey(row.id)])[cacheKey(row.id)];
+
+        const readRowPrice = (row) => {
+          const entry = priceEntry(row);
+          if (entry?.ok) {
+            const average = chooseAverage(entry, null, row.rarity || null);
+            row.average = average == null ? Number.NaN : average;
+            row.sales = salesOf(entry, row.rarity);
+          }
+          return entry;
+        };
+
+        // Jamais chargés d'abord, puis trop anciens, dans l'ordre de la liste affichée.
+        const values = runtime.priceUi.createValuesControl(() => {
+          const unknown = [];
+          const old = [];
+          for (const { row } of visibleRows) {
+            const entry = priceEntry(row);
+            if (runtime.priceLoader.isPending(row.id) || runtime.priceLoader.isFresh(entry)) continue;
+            (entry?.ok ? old : unknown).push(row);
+          }
+          return [...unknown, ...old];
+        });
+
+        let summary = { note: '', label: '', whole: false };
+        const paintSummary = () => {
+          const visibleCards = visibleRows.map(({ row }) => row);
+          const estimate = estimateValue(visibleCards);
+          const plural = visibleRows.length > 1 ? 's' : '';
+          values.refresh();
+
+          if (valueMode) {
+            filterCount.textContent = `${visibleRows.length} carte${plural}${summary.note}`;
+            list.replaceChildren(createValuePanel(visibleCards, summary));
+            return;
+          }
+          filterCount.textContent = `${visibleRows.length} carte${plural}` +
+            `${estimate.total > 0 ? ` • ≈ ${formatAverage(Math.round(estimate.total))} W` : ''}` +
+            `${estimate.unpriced ? ` • ${estimate.unpriced} sans prix chargé` : ''}${summary.note}`;
+        };
+
+        // Cent cartes mises en file préviennent cent fois : un seul recalcul pour toute la rafale.
+        const updatedIds = new Set();
+        let summaryTimer = null;
+        openModalPrice = (id) => {
+          updatedIds.add(id);
+          summaryTimer ??= setTimeout(() => {
+            summaryTimer = null;
+            if (closed) return;
+            for (const { row } of visibleRows) if (updatedIds.has(row.id)) readRowPrice(row);
+            updatedIds.clear();
+            paintSummary();
+          }, 200);
+        };
+
         const createRankingRow = (row, index) => {
           const item = document.createElement('div');
           item.className = 'wm-ranking-row';
@@ -688,12 +787,7 @@
 
           const price = document.createElement('div');
           const paintPrice = () => {
-            const entry = cacheMemory.get(row.id) || storageGet([cacheKey(row.id)])[cacheKey(row.id)];
-            if (entry?.ok) {
-              const average = chooseAverage(entry, null, row.rarity || null);
-              row.average = average == null ? Number.NaN : average;
-              row.sales = salesOf(entry, row.rarity);
-            }
+            const entry = readRowPrice(row);
             const pending = runtime.priceLoader.isPending(row.id);
             // Un « — » de moins d'un jour vient du site lui-même (aucune vente) : rien à redemander.
             const stale = !pending && !runtime.priceLoader.isFresh(entry);
@@ -882,7 +976,7 @@
           const filterActive = starredOnly || untaggedOnly || gifOnly || unpricedOnly || Boolean(tag) || Boolean(rarity) ||
             duplicatesOnly || regularSalesOnly;
 
-          let pool = filterActive ? filterableRows : rankedRows;
+          let pool = filterActive || valueMode ? filterableRows : rankedRows;
           let result = null;
 
           if (unpricedOnly) {
@@ -923,13 +1017,16 @@
             (!regularSalesOnly || !row.sales || (Number(row.sales.recent) || 0) >= MIN_RECENT_SALES)
           ));
 
-          const unpricedCount = visibleRows
-            .filter(({ row }) => !Number.isFinite(row.average)).length;
-          const plural = visibleRows.length > 1 ? 's' : '';
-
-          filterCount.textContent = filterActive
-            ? `${visibleRows.length} carte${plural}${unpricedCount ? ` • ${unpricedCount} sans prix chargé` : ''}${note}`
-            : '';
+          const label = [
+            starredOnly && 'Favoris',
+            tag ? tag.name : (untaggedOnly && 'Sans étiquette') || (gifOnly && 'GIFs'),
+            rarity && `Rareté ${rarity}`,
+            duplicatesOnly && 'Doublons',
+            regularSalesOnly && `≥ ${MIN_RECENT_SALES} ventes / 30 j`
+          ].filter(Boolean).join(' • ');
+          summary = { note, label: label || 'Toute la collection', whole: !filterActive && !status.incomplete };
+          paintSummary();
+          if (valueMode) return;
 
           renderedCount = 0;
           priceCells.clear();
@@ -974,6 +1071,9 @@
 
         const close = () => {
           closed = true;
+          openModalPrice = null;
+          clearTimeout(summaryTimer);
+          values.stop();
           priceCells.clear();
           observer.disconnect();
           overlay.remove();
@@ -984,10 +1084,10 @@
           if (event.target === overlay) close();
         });
 
-        modal.append(header, createCollectionValue(rows, status));
+        modal.append(header);
         if (cacheNotice) modal.append(cacheNotice);
         if (salesEnabled) modal.append(saleControls);
-        modal.append(filters, list);
+        modal.append(filters, values.root, list);
         overlay.append(modal);
         document.body.append(overlay);
 
@@ -1168,7 +1268,7 @@
       });
 
 
-      return { openRankingModal, onPriceUpdated, createCollectionValue };
+      return { openRankingModal, onPriceUpdated, estimateValue, createValuePanel };
     }
   };
 })();

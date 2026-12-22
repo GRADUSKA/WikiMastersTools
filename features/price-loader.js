@@ -25,6 +25,8 @@
       let inFlightId = null;
       let lastStartAt = 0;
       let pumpTimer = null;
+      const MAX_FAILURES = 3;
+      let failures = 0;
 
       function blockedUntil() {
         return Number(readLocalValue(PRICE_BLOCK_KEY)) || 0;
@@ -35,7 +37,8 @@
       }
 
       // Seul un clic (manual) envoie une requête ; le reste se contente du cache.
-      function loadCacheForCards(cards, { manual = false } = {}) {
+      // force : le clic demande le prix même s'il est récent (historique manquant dans le bilan).
+      function loadCacheForCards(cards, { manual = false, force = false } = {}) {
         registerCards(cards);
         cards = [...new Map(cards.filter((card) => card?.id && card?.title).map((card) => [card.id, card])).values()];
 
@@ -45,7 +48,7 @@
         for (const { id } of cards) {
           const entry = stored[cacheKey(id)] ?? cacheMemory.get(id);
           if (isCacheEntryValid(entry, now)) cacheMemory.set(id, entry);
-          if (manual && !isFresh(entry, now)) enqueue(id);
+          if (manual && (force || !isFresh(entry, now))) enqueue(id);
           runtime.priceUi.renderKnownCard(id);
         }
 
@@ -85,6 +88,17 @@
         const id = queued.shift();
         queuedIds.delete(id);
         requestAverage(id);
+      }
+
+      // Arrête un lot : la requête déjà partie se termine, les suivantes sont abandonnées.
+      function cancel(ids) {
+        const doomed = new Set(ids);
+        const removed = queued.filter((id) => doomed.has(id));
+        queued.splice(0, queued.length, ...queued.filter((id) => !doomed.has(id)));
+        for (const id of removed) {
+          queuedIds.delete(id);
+          runtime.priceUi.renderKnownCard(id);
+        }
       }
 
       // Bloqué : on abandonne les clics en attente au lieu de les rejouer plus tard.
@@ -127,13 +141,37 @@
           return;
         }
 
+        storePrice(id, detail);
+        // Le site ne répond plus : inutile d'insister avec le reste de la file.
+        failures = detail.ok ? 0 : failures + 1;
+        if (failures >= MAX_FAILURES) {
+          failures = 0;
+          dropQueue();
+        }
+        pumpQueue();
+      }
+
+      // Le site ne garde qu'environ six mois de semaines : celles déjà connues restent.
+      function mergeWeekly(previous, next) {
+        const merged = {};
+        for (const rarity of new Set([...Object.keys(previous || {}), ...Object.keys(next || {})])) {
+          const weeks = new Map([...(previous?.[rarity] || []), ...(next?.[rarity] || [])].map((week) => [week[0], week]));
+          merged[rarity] = [...weeks.values()].sort((a, b) => a[0].localeCompare(b[0]));
+        }
+        return merged;
+      }
+
+      function storePrice(id, detail) {
+        const previous = cacheMemory.get(id) ?? storageGet(cacheKey(id))[cacheKey(id)];
         const entry = {
           fetchedAt: Date.now(),
           averages: detail.ok ? (detail.averages || {}) : {},
           ok: Boolean(detail.ok)
         };
-        if (detail.ok) entry.sales = detail.sales || {};
-        else entry.retryAfterMs = Number(detail.retryAfterMs) || ERROR_CACHE_TTL;
+        if (detail.ok) {
+          entry.sales = detail.sales || {};
+          if (detail.weekly) entry.weekly = mergeWeekly(previous?.weekly, detail.weekly);
+        } else entry.retryAfterMs = Number(detail.retryAfterMs) || ERROR_CACHE_TTL;
 
         // Une carte à quelques W ne mérite pas d'être redemandée chaque jour, quelle que soit sa rareté.
         const rarity = cardMetaById.get(id)?.rarity;
@@ -149,7 +187,6 @@
         }
 
         // Un échec ne remplace pas un ancien prix valable.
-        const previous = cacheMemory.get(id);
         if (detail.ok || !previous?.ok) {
           cacheMemory.set(id, entry);
           storageSet({ [cacheKey(id)]: entry });
@@ -160,9 +197,16 @@
         } catch (error) {
           reportError('rendu prix', error);
         }
-
-        pumpQueue();
       }
+
+      // Historique que le site vient de charger lui-même : le prix est à jour sans requête de plus.
+      window.addEventListener('wm-average-prices-seen', (event) => {
+        try {
+          if (event.detail?.id && event.detail.ok) storePrice(event.detail.id, event.detail);
+        } catch (error) {
+          reportError('prix vu', error);
+        }
+      });
 
       window.addEventListener('wm-average-response', (event) => {
         try {
@@ -176,7 +220,7 @@
         return queuedIds.has(id) || inFlightId === id;
       }
 
-      return { loadCacheForCards, isPending, isFresh, isBlocked, blockedUntil };
+      return { loadCacheForCards, cancel, isPending, isFresh, isBlocked, blockedUntil, MANUAL_GAP_MS };
     }
   };
 })();

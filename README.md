@@ -70,6 +70,15 @@ paquet réel n'est consommé par ces tests.
 
 *Heure de Paris*
 
+- **22/12/2026 — v4.50.0** — Bilan au prix du moment, estimation à part, et stockage allégé :
+  - Bilan : chaque achat et chaque vente est jugé d'après le prix moyen de la carte au moment de la transaction (la semaine en question), retrouvé dans l'historique du site, même pour une transaction déjà passée (il remonte à environ six mois). Sous la pastille : « moyenne du moment → aujourd'hui ». Tant que le prix du moment n'est pas connu, la comparaison se fait au prix actuel (« auj. ») ;
+  - si ta transaction est la seule vente de sa semaine, la semaine d'avant sert de repère, au lieu de comparer la carte à elle-même ;
+  - nouveau bouton « Valeurs », comme sur les échanges, dans le Bilan, « Estimation » et « Plus chères » : un clic charge à la suite les prix inconnus ou trop anciens des cartes de la liste filtrée (une étiquette, une rareté, une période…). Une requête toutes les 4 s, 100 prix au plus par clic, avec l'avancement et « Arrêter ». Le chargement s'arrête aussi quand la fenêtre est fermée, au premier blocage du site ou après trois échecs de suite ;
+  - Bilan : « ↻ » actualise une ligne précise ;
+  - ouvrir le graphique des prix d'une carte sur le site met aussi son prix à jour, sans requête de plus ;
+  - l'export CSV a une colonne de plus : le prix moyen du moment ;
+  - nouveau bouton « Estimation » : la valeur de ta collection a sa propre fenêtre, recalculée selon l'étiquette, la rareté, les favoris, les doublons ou les ventes choisis, avec la répartition par rareté. « Plus chères » affiche la valeur des cartes filtrées à côté de leur nombre ;
+  - les prix quittent le localStorage, limité à environ 10 Mo et presque plein, pour IndexedDB. Les prix déjà chargés sont repris au premier chargement de la page.
 - **09/12/2026 — v4.49.0** — Bilan : chaque achat et chaque vente est comparé au prix moyen de la carte dans sa rareté. Une pastille verte (bonne affaire : acheté sous la moyenne ou vendu au-dessus), rouge (mauvaise) ou grise (à moins de 10 % du prix du marché) montre l'écart, avec la moyenne dessous ; « Voir le prix » charge une moyenne inconnue d'un clic. Nouvelle case « Vs prix moyen » (ce que tes achats ont fait économiser et tes ventes rapporter par rapport à la moyenne, nombre de bonnes et mauvaises affaires), écart moyen des achats et des ventes, filtres « Bonnes affaires » / « Mauvaises affaires », tri « Meilleures / Pires affaires », et deux colonnes de plus dans l'export CSV. Le prix moyen utilisé est celui d'aujourd'hui, pas celui du jour de la transaction ; une pastille en pointillés signale une moyenne qui ne repose que sur une seule vente (peut-être la tienne). Sur téléphone, la date passe sous le titre et les filtres se rangent deux par ligne.
 - **09/12/2026 — v4.48.0** — Familles : nouvelle famille intégrée « Liste de souhaits », en tête de la page, qui se remplit toute seule depuis ta liste de souhaits du site :
   - au passage : chaque page de ta liste de souhaits que tu parcours dans « Toutes les cartes » (filtre « Liste de souhaits ») met la famille à jour, sans requête de plus ;

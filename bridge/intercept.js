@@ -42,6 +42,9 @@
               response.clone().json().then(emitPackOpened).catch(() => {});
             } else if (url && isWishlistCardsApi(url) && method.toUpperCase() === 'GET') {
               response.clone().json().then((json) => emitWishlistPage(url, json)).catch(() => {});
+            } else if (url && runtime.prices?.priceHistoryCardId(url)) {
+              response.clone().json()
+                .then((json) => runtime.prices.emitSeenPrices(runtime.prices.priceHistoryCardId(url), json)).catch(() => {});
             }
           } catch (_) {}
         }).catch(() => {
@@ -71,7 +74,8 @@
               isMarketplaceDetailApi(this.__wmUrl) ||
               isMarketplaceFeedApi(this.__wmUrl) ||
               isPacksOpenApi(this.__wmUrl) ||
-              isWishlistCardsApi(this.__wmUrl)
+              isWishlistCardsApi(this.__wmUrl) ||
+              runtime.prices?.priceHistoryCardId(this.__wmUrl)
             )
           ) {
             this.addEventListener('load', () => {
@@ -100,6 +104,8 @@
                   emitPackOpened(json);
                 } else if (isWishlistCardsApi(this.__wmUrl)) {
                   emitWishlistPage(this.__wmUrl, json);
+                } else {
+                  runtime.prices.emitSeenPrices(runtime.prices.priceHistoryCardId(this.__wmUrl), json);
                 }
               } catch (_) {}
             }, { once: true });

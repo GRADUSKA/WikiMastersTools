@@ -146,8 +146,19 @@
         event.preventDefault();
         event.stopPropagation();
         const meta = cardMetaById.get(badge.dataset.wmAskId);
-        if (meta) runtime.priceLoader.loadCacheForCards([meta], { manual: true });
+        if (meta) runtime.priceLoader.loadCacheForCards([meta], { manual: true, force: badge.dataset.wmAskForce === '1' });
       }, true);
+
+      // Prix lus d'IndexedDB après l'arrivée des premières cartes : leurs badges sont redessinés.
+      runtime.core.pricesReady.then(() => {
+        for (const { id } of [...cardMetaById.values()]) {
+          if (cacheMemory.has(id)) continue;
+          const entry = storageGet(cacheKey(id))[cacheKey(id)];
+          if (!isCacheEntryValid(entry)) continue;
+          cacheMemory.set(id, entry);
+          renderKnownCard(id);
+        }
+      }).catch((error) => reportError('prix mémorisés', error));
 
       function chooseAverage(cacheEntry, cardEl, explicitRarity = null) {
         if (cacheEntry?.ok === false) return null;
@@ -523,6 +534,65 @@
         }
       });
 
+      // Bouton « Valeurs », comme sur les échanges, pour une liste de cartes : un clic charge à la suite
+      // les prix que renvoie cardsToLoad(), au rythme du chargeur. Lot borné, visible et arrêtable ;
+      // il s'arrête aussi au premier blocage du site et à la fermeture de la fenêtre (stop).
+      const VALUES_RUN_LIMIT = 100;
+
+      function createValuesControl(cardsToLoad) {
+        const root = document.createElement('div');
+        root.className = 'wm-values-control';
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'wm-tool-button';
+        const status = document.createElement('span');
+        status.className = 'wm-values-status';
+        root.append(button, status);
+        let run = [];
+
+        function refresh() {
+          const loader = runtime.priceLoader;
+          const waiting = run.filter((id) => loader.isPending(id)).length;
+          if (waiting) {
+            const minutes = Math.ceil(waiting * loader.MANUAL_GAP_MS / 60000);
+            button.disabled = false;
+            button.textContent = 'Arrêter';
+            button.title = 'Arrête le chargement ; les prix déjà reçus sont gardés';
+            status.textContent = `Chargement des prix : ${run.length - waiting} sur ${run.length} • environ ${minutes} min`;
+            return;
+          }
+          run = [];
+          const count = cardsToLoad().length;
+          const blocked = loader.isBlocked();
+          button.disabled = blocked || !count;
+          button.textContent = 'Valeurs';
+          button.title = 'Charge les prix inconnus ou trop anciens des cartes de cette liste, un toutes les ' +
+            `${loader.MANUAL_GAP_MS / 1000} s, ${VALUES_RUN_LIMIT} au plus par clic. Garde cette fenêtre ouverte.`;
+          status.textContent = blocked
+            ? `Prix en pause : le site a limité les requêtes jusqu’à ${timeFormat.format(loader.blockedUntil())}`
+            : (count
+                ? `${formatAverage(count)} prix à charger ou actualiser${count > VALUES_RUN_LIMIT ? ` (${VALUES_RUN_LIMIT} par clic)` : ''}`
+                : 'Tous les prix sont à jour');
+        }
+
+        function stop() {
+          runtime.priceLoader.cancel(run);
+        }
+
+        button.addEventListener('click', () => {
+          if (run.some((id) => runtime.priceLoader.isPending(id))) {
+            stop();
+          } else {
+            const cards = cardsToLoad().slice(0, VALUES_RUN_LIMIT);
+            run = cards.map((card) => card.id);
+            runtime.priceLoader.loadCacheForCards(cards, { manual: true, force: true });
+          }
+          refresh();
+        });
+
+        return { root, refresh, stop };
+      }
+
       function renderKnownCard(id) {
         renderOne(id);
         renderMarketplaceAverage(id);
@@ -686,7 +756,7 @@
       }
 
       return {
-        getRarityFromCard, formatAverage, chooseAverage, renderCollectionCard,
+        getRarityFromCard, formatAverage, chooseAverage, renderCollectionCard, createValuesControl,
         hydrateCacheForCards, renderVisibleCollectionCards, renderMarketplaceAverage,
         renderMarketplaceCurrent, renderMarketplaceDeals, renderKnownCard, renderGlobalCollectionInspectedCard,
         ensureGlobalCollectionInspectedCard

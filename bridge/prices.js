@@ -15,11 +15,13 @@
       // Même prix que l'onglet « Marché » du site : la moyenne de la semaine en cours,
       // ou de la dernière semaine qui a eu des ventes, pour chaque rareté.
       // Le nombre de ventes sur 30 jours dit si ce prix repose sur une vente isolée.
+      // L'historique [semaine, moyenne, ventes] donne le prix moyen à la date d'un achat passé.
       function pricesFrom(json) {
         if (!json?.by_rarity || typeof json.by_rarity !== 'object' || Array.isArray(json.by_rarity)) return null;
 
         const averages = {};
         const sales = {};
+        const weekly = {};
         const since = new Date(Date.now() - RECENT_SALES_MS).toISOString().slice(0, 10);
         for (const [rarity, history] of Object.entries(json.by_rarity)) {
           if (!RARITIES.includes(rarity) || !Array.isArray(history?.weekly)) continue;
@@ -35,8 +37,26 @@
               .reduce((sum, week) => sum + Number(week.count), 0),
             last: last.start.slice(0, 10)
           };
+          weekly[rarity] = weeks.map((week) => [week.start.slice(0, 10), Number(week.avg), Number(week.count)]);
         }
-        return { averages, sales };
+        return { averages, sales, weekly };
+      }
+
+      const PRICE_HISTORY_PATH = /^\/api\/marketplace\/cards\/([^/]+)\/price-history\/?$/;
+
+      function priceHistoryCardId(url) {
+        try {
+          const id = new URL(url, location.origin).pathname.match(PRICE_HISTORY_PATH)?.[1];
+          return id ? decodeURIComponent(id) : null;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      // Le site a chargé lui-même l'historique d'une carte (graphique des prix) : lu au passage, sans requête.
+      function emitSeenPrices(id, json) {
+        const prices = pricesFrom(json);
+        if (prices) window.dispatchEvent(new CustomEvent('wm-average-prices-seen', { detail: { id, ok: true, ...prices } }));
       }
 
       function respond(detail) {
@@ -85,7 +105,7 @@
         }
       });
 
-      return {};
+      return { priceHistoryCardId, emitSeenPrices };
     }
   };
 })();

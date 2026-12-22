@@ -52,7 +52,7 @@
             ['marketplacePrice', 'Prix moyen sur Marketplace', 'Affiche le prix moyen sur la fiche d’une annonce Marketplace.'],
             ['marketplaceDeals', 'Bonnes affaires sur Marketplace', 'Affiche la moyenne et l’écart de prix sur chaque annonce de la liste dont le prix est déjà connu.'],
             ['globalCollectionPrice', 'Prix dans la collection globale', 'Affiche le prix moyen quand une carte est inspectée dans la collection globale.'],
-            ['ranking', 'Classement « Plus chères »', 'Ajoute le classement des cartes connues par prix moyen.'],
+            ['ranking', 'Classement « Plus chères » et « Estimation »', 'Ajoute le classement des cartes connues par prix moyen, et la valeur estimée de ta collection ou d’une catégorie.'],
             ['rankingSales', 'Mise en vente depuis le classement', 'Affiche les contrôles pour mettre directement une carte en vente depuis le classement.'],
             ['compactMode', 'Mode compact', 'Ajoute le bouton Compact dans les vues collection.'],
             ['gifView', 'Cartes GIF', 'Ajoute le bouton « GIFs » à la collection : affiche les cartes dont l’illustration du site est un GIF.'],
@@ -320,13 +320,13 @@
         clearButton.type = 'button';
         clearButton.className = 'wm-tool-button wm-secondary-button';
         clearButton.textContent = 'Vider';
-        clearButton.addEventListener('click', () => {
+        clearButton.addEventListener('click', async () => {
           if (!confirm('Vider le cache ?\n\nLes prix, la collection mémorisée et les images retrouvées seront supprimés, puis la page sera rechargée. Tes réglages, tes familles et tes statistiques de tirage sont conservés.')) {
             return;
           }
 
           try {
-            core.clearCaches();
+            await core.clearCaches().done;
           } catch (_) {
             clearButton.textContent = 'Impossible';
             return;

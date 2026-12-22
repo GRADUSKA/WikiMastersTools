@@ -75,7 +75,8 @@
     isFeatureEnabled: runtime.settings.isEnabled,
     // Un prix expiré ne doit pas valoriser un paquet : la vraie valeur arrive avec le rafraîchissement.
     priceEntry: (id) => {
-      const entry = runtime.core.cacheMemory.get(id) || runtime.core.readLocalValue(runtime.core.cacheKey(id));
+      const key = runtime.core.cacheKey(id);
+      const entry = runtime.core.cacheMemory.get(id) || runtime.core.storageGet(key)[key];
       return runtime.core.isCacheEntryValid(entry) ? entry : undefined;
     },
     chooseAverage: runtime.priceUi.chooseAverage,
